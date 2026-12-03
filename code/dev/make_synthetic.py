@@ -20,6 +20,7 @@ def t(h):
 
 
 hosp, adt, rrt, labs, vitals, dx = [], [], [], [], [], []
+med_continuous, med_intermittent, fluid_in, fluid_out = [], [], [], []
 patients = {}
 
 
@@ -33,9 +34,11 @@ def add_hosp(pid, hid, age, admit=0, icu=((2, 300, "icu"),), disch=400):
         adt.append(dict(hospitalization_id=hid, in_dttm=t(start), out_dttm=t(end), location_category=loc))
 
 
-def add_rrt(hid, start, end, mode):
+def add_rrt(hid, start, end, mode, dialysate=None, pre=None, post=None):
     for h in range(start, end + 1):
-        rrt.append(dict(hospitalization_id=hid, recorded_dttm=t(h), mode_category=mode, blood_flow_rate=200.0))
+        rrt.append(dict(hospitalization_id=hid, recorded_dttm=t(h), mode_category=mode, blood_flow_rate=200.0,
+                        dialysate_flow_rate=dialysate, pre_filter_replacement_fluid_rate=pre,
+                        post_filter_replacement_fluid_rate=post))
 
 
 def add_phos(hid, at, value, specimen="plasma_blood", unit="mg/dl"):
@@ -52,12 +55,33 @@ def add_dx(hid, code, poa=1, code_format="ICD10CM"):
                    diagnosis_primary=0, poa_present=poa))
 
 
+def add_infusion(hid, at, category, rate, unit, action="administered"):
+    med_continuous.append(dict(hospitalization_id=hid, admin_dttm=t(at), med_category=category, med_dose=rate,
+                               med_dose_unit=unit, mar_action_group=action))
+
+
+def add_dose(hid, at, category, group, route, dose, unit, action="administered"):
+    med_intermittent.append(dict(hospitalization_id=hid, admin_dttm=t(at), med_category=category, med_group=group,
+                                 med_route_category=route, med_dose=dose, med_dose_unit=unit,
+                                 mar_action_group=action))
+
+
+def add_input(hid, at, category, volume):
+    fluid_in.append(dict(hospitalization_id=hid, recorded_dttm=t(at), input_category=category, input_volume=volume))
+
+
+def add_output(hid, at, category, value, unit="mL"):
+    fluid_out.append(dict(hospitalization_id=hid, recorded_dttm=t(at), output_category=category,
+                          output_value=value, output_unit=unit))
+
+
 # p01 typical, long admission: included, baseline present, follow-up cut at t0 + 28 d
-add_hosp("p01", "h01", 60, disch=1000); add_rrt("h01", 10, 60, "cvvhdf"); add_phos("h01", 5, 3.5)
+add_hosp("p01", "h01", 60, disch=1000); add_phos("h01", 5, 3.5)
+add_rrt("h01", 10, 33, "cvvhdf", 1000.0, 500.0, 500.0); add_rrt("h01", 34, 60, "cvvhdf", 1500.0, 750.0, 750.0)
 # p02 age 17: not adult
 add_hosp("p02", "h02", 17); add_rrt("h02", 10, 20, "cvvh")
 # p03 age exactly 18, no phosphate ever: included without baseline
-add_hosp("p03", "h03", 18); add_rrt("h03", 10, 20, "cvvhd")
+add_hosp("p03", "h03", 18); add_rrt("h03", 10, 20, "cvvhd", 1800.0)
 # p04 phosphate 2.2 before CRRT: excluded
 add_hosp("p04", "h04", 50); add_rrt("h04", 10, 20, "cvvh"); add_phos("h04", 5, 2.2)
 # p05 scuf first, cvvhdf later: index at the cvvhdf start
@@ -119,6 +143,49 @@ add_dx("h15", "Z992"); add_dx("h15", "c79.51"); add_dx("h15", "C34.90")
 #     before t0 and takes the first recorded
 add_vital("h17", 30, "weight_kg", 60.0); add_vital("h17", 45, "weight_kg", 65.0); add_vital("h17", 30, "height_cm", 180.0)
 
+# 02 stage 2. p01 t0 10, CRRT end 60, phosphate window 10-108; weight 80.
+# p01 CRRT 2000 mL/h for hours 10-33, 3000 mL/h for 34-60: dose 25 initial and over 24 h, 31.25 over
+#     48 h, 31.5 over 72 h (cut at CRRT end: 24 h at 2000 + 26 h at 3000)
+# p01 insulin infusion 2 u/h from before t0, 4 u/h at 20, stopped at 30, 1 u/h at 50 with no further row
+#     (held 24 h): 20 + 40 + 24 = 84 u; lispro 6 u at 40 counts, 10 u after the window and a glargine dose
+#     not given do not: 90 u in all. An intermittent TPN not given does not count
+add_infusion("h01", 5, "insulin_regular", 2.0, "units/hr"); add_infusion("h01", 20, "insulin_regular", 4.0, "units/hr")
+add_infusion("h01", 30, "insulin_regular", None, "units/hr", action="not_administered")
+add_infusion("h01", 50, "insulin_regular", 1.0, "units/hr")
+add_dose("h01", 40, "insulin_lispro", "endocrine", "subcutaneous", 6.0, "units")
+add_dose("h01", 120, "insulin_lispro", "endocrine", "subcutaneous", 10.0, "units")
+add_dose("h01", 45, "insulin_glargine", "endocrine", "subcutaneous", 20.0, "units", action="not_administered")
+add_dose("h01", 20, "tpn", "fluids_electrolytes", "iv", 1000.0, "ml", action="not_administered")
+# p01 phosphate: 15 mmol IV before t0, 30 IV and 8 enteral in the window; 15 after the window and 10 not
+#     given do not count: 53 mmol (45 IV, 8 enteral), 15 before t0
+add_dose("h01", 2, "potassium_phosphate", "phosphate_repletion", "iv", 15.0, "mmol")
+add_dose("h01", 40, "sodium_phosphate", "phosphate_repletion", "iv", 30.0, "mmol")
+add_dose("h01", 50, "potassium_sodium_phosphate", "phosphate_repletion", "enteral", 8.0, "mmol")
+add_dose("h01", 115, "potassium_phosphate", "phosphate_repletion", "iv", 15.0, "mmol")
+add_dose("h01", 60, "sodium_glycerophosphate", "phosphate_repletion", "iv", 10.0, "mmol", action="not_administered")
+# p01 fluids: day -1 [-14, 10) urine 300; day 0 [10, 34) enteral 50 + RRT fluid 2000 in, UF 1500 out. A
+#     stool count (occurrences) and a 20,000 mL UF row (outlier) are not counted
+add_input("h01", 20, "enteral_nutrition", 50.0); add_input("h01", 30, "renal_replacement_fluids", 2000.0)
+add_output("h01", 5, "urethral", 300.0); add_output("h01", 30, "ultrafiltration", 1500.0)
+add_output("h01", 40, "stool", 1.0, unit="occurrences"); add_output("h01", 45, "ultrafiltration", 20000.0)
+# p03 one CRRT rate out of range (blanked); no weight, so no dose
+for row in rrt:
+    if row["hospitalization_id"] == "h03" and row["recorded_dttm"] == t(15):
+        row["dialysate_flow_rate"] = 50000.0
+# p05 TPN infusion started before t0, held 24 h into the window; enteral free water is not enteral nutrition
+add_infusion("h05", 40, "tpn", 80.0, "ml/hr"); add_input("h05", 60, "enteral_water", 100.0)
+# p13 insulin infusion rate out of range (blanked): no insulin
+add_infusion("h13", 80, "insulin_regular", 900.0, "units/hr")
+# p15 phosphate dose out of range (blanked): no repletion
+add_dose("h15", 95, "sodium_phosphate", "phosphate_repletion", "iv", 150.0, "mmol")
+
+# Site CRRT fluids (config.dev.json): fluid A until 2025-01-02, fluid B (phosphate) from then, by t0's
+# local date. t0 at hour 10 is 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
+CRRT_FLUIDS = [
+    {"name": "Fluid A", "contains_phosphate": False, "start_date": "2024-01-01", "end_date": "2025-01-02"},
+    {"name": "Fluid B", "contains_phosphate": True, "start_date": "2025-01-02", "end_date": None},
+]
+
 _NONE = dict(weight_kg=None, weight_source=None, height_cm=None, bmi=None, esrd=None, charlson_index=None)
 _DEFAULT = dict(sex_category="male", race_category="white", ethnicity_category="non_hispanic")
 _SAME_IN_BOTH = {
@@ -139,7 +206,37 @@ COVARIATES = {
     ("primary", "p17"): dict(**_P17, weight_kg=65.0, weight_source="before_t0", bmi=65 / 1.8 ** 2),
     ("with_avvh", "p17"): dict(**_P17, weight_kg=60.0, weight_source="first_recorded", bmi=60 / 1.8 ** 2),
 }
+_STAGE2_NONE = dict(crrt_dose_initial=None, crrt_dose_24h=None, crrt_dose_48h=None, crrt_dose_72h=None,
+                    tpn=False, insulin_infusion=False, insulin_intermittent=False, insulin_units=0,
+                    phos_repletion=False, phos_repletion_mmol=0, phos_repletion_mmol_iv=0,
+                    phos_repletion_mmol_enteral=0, phos_repletion_before_t0=False, phos_repletion_mmol_before_t0=0,
+                    enteral_nutrition=False, net_balance_before_t0_ml=None)
+_FLUID_A = dict(crrt_fluid="Fluid A", crrt_fluid_contains_phosphate=False)
+_FLUID_B = dict(crrt_fluid="Fluid B", crrt_fluid_contains_phosphate=True)
+_STAGE2 = {
+    "p01": dict(crrt_modality="cvvhdf", crrt_dose_initial=25.0, crrt_dose_24h=25.0, crrt_dose_48h=31.25,
+                crrt_dose_72h=31.5, insulin_infusion=True, insulin_intermittent=True, insulin_units=90.0,
+                phos_repletion=True, phos_repletion_mmol=53.0, phos_repletion_mmol_iv=45.0,
+                phos_repletion_mmol_enteral=8.0, phos_repletion_before_t0=True, phos_repletion_mmol_before_t0=15.0,
+                enteral_nutrition=True, net_balance_before_t0_ml=-300.0, **_FLUID_A),
+    "p03": dict(crrt_modality="cvvhd", **_FLUID_A),
+    "p05": dict(crrt_modality="cvvhdf", tpn=True, **_FLUID_B),
+    "p11": dict(crrt_modality="cvvh", **_FLUID_A),
+    "p13": dict(crrt_modality="cvvh", **_FLUID_B),
+    "p15": dict(crrt_modality="cvvh", **_FLUID_B),
+}
+for (_d, _pid), _v in COVARIATES.items():
+    _v.update({**_STAGE2_NONE, **_STAGE2.get(_pid, {})})
+COVARIATES[("primary", "p17")].update(crrt_modality="cvvhdf", **_FLUID_B)
+COVARIATES[("with_avvh", "p17")].update(crrt_modality="avvh", **_FLUID_A)
+# ("primary", "p01") daily fluids: day -> (hours_in_hospital, input_ml, output_ml, net_ml)
+DAILY_FLUIDS_P01 = {-3: (0, None, None, None), -2: (0, None, None, None), -1: (10, None, 300.0, -300.0),
+                    0: (24, 2050.0, 1500.0, 550.0), 1: (24, None, None, None), 2: (24, None, None, None)}
 COVARIATE_COUNTS = {
+    "outliers.renal_replacement_therapy.dialysate_flow_rate.out_of_range": 1,
+    "outliers.medication_admin_continuous.insulin_regular.out_of_range": 1,
+    "outliers.medication_admin_intermittent.sodium_phosphate.out_of_range": 1,
+    "outliers.output.output_value.out_of_range": 1,
     "outliers.vitals.weight_kg.out_of_range": 1,
     "outliers.vitals.height_cm.out_of_range": 1,
     "primary.patients": 12,
@@ -201,11 +298,15 @@ def main():
     data = DEV / "clif"
     data.mkdir(parents=True, exist_ok=True)
     for name, rows in [("hospitalization", hosp), ("adt", adt), ("renal_replacement_therapy", rrt), ("labs", labs),
-                       ("patient", list(patients.values())), ("vitals", vitals), ("hospital_diagnosis", dx)]:
+                       ("patient", list(patients.values())), ("vitals", vitals), ("hospital_diagnosis", dx),
+                       ("medication_admin_continuous", med_continuous),
+                       ("medication_admin_intermittent", med_intermittent),
+                       ("input", fluid_in), ("output", fluid_out)]:
         pd.DataFrame(rows).to_parquet(data / f"clif_{name}.parquet", index=False)
     (DEV / "config.dev.json").write_text(json.dumps({
         "site": "SYNTHETIC", "data_directory": str(data), "filetype": "parquet", "timezone": "US/Central",
         "clif_version": "3.0.0", "small_cell_threshold": 11, "redact_site_names": [], "output_root": "output",
+        "crrt_fluids": CRRT_FLUIDS,
     }, indent=2) + "\n")
     print(f"wrote synthetic CLIF 3.0 tables to {data}")
 

@@ -59,6 +59,16 @@ for key, expected in syn.COVARIATES.items():
     bad = {k: (g[k], v) for k, v in expected.items() if not same(g[k], v)}
     check(f"{key[0]}: {key[1]} covariates", not bad, bad)
 
+days = {row[0]: row[1:] for row in con.execute(f"""
+    SELECT day, hours_in_hospital, input_ml, output_ml, net_ml
+    FROM read_parquet('{OUT / 'intermediate_phi/02_covariates/daily_fluids.parquet'}')
+    WHERE cohort_definition = 'primary' AND patient_id = 'p01'""").fetchall()}
+check("primary: p01 daily fluid days", sorted(days) == sorted(syn.DAILY_FLUIDS_P01), sorted(days))
+for day, expected in syn.DAILY_FLUIDS_P01.items():
+    g = days.get(day)
+    check(f"primary: p01 daily fluids day {day}", g is not None and all(same(a, b) for a, b in zip(g, expected)),
+          (g, expected))
+
 with open(OUT / "final_no_phi/02_covariates/counts.csv") as f:
     counts = {row["step"]: row["n"] for row in csv.DictReader(f)}
 thr = 11

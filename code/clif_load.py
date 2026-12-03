@@ -3,7 +3,8 @@
 Each view exposes only the declared columns under their logical names. Naive timestamps are read
 as site-local time (config `timezone`); the session runs in UTC so interval math is unambiguous.
 Tables listed under `outlier_ranges` have out-of-range values (and, where a unit column is given,
-values in another unit) set to NULL, as clifpy's outlier handler does; the row is kept.
+values in another unit) set to NULL, as clifpy's outlier handler does; the row is kept. A table's
+ranges are either per category of one value column, or per column (`columns:`).
 """
 from pathlib import Path
 
@@ -43,11 +44,25 @@ def connect(cfg, defs, tables):
             select.append(f"{expr} AS {col}")
         raw = f"raw_{table}"
         con.execute(f"CREATE VIEW {raw} AS SELECT {', '.join(select)} FROM {src}")
-        if defs.has(f"outlier_ranges.{table}"):
-            _blank_outliers(con, defs(f"outlier_ranges.{table}"), table, raw, list(physical))
-        else:
+        if not defs.has(f"outlier_ranges.{table}"):
             con.execute(f"CREATE VIEW {table} AS SELECT * FROM {raw}")
+        elif "columns" in defs(f"outlier_ranges.{table}"):
+            _blank_column_outliers(con, defs(f"outlier_ranges.{table}"), table, raw, list(physical))
+        else:
+            _blank_outliers(con, defs(f"outlier_ranges.{table}"), table, raw, list(physical))
     return con
+
+
+def _blank_column_outliers(con, rule, table, raw, columns):
+    """Ranges that apply to a whole column, e.g. a flow rate, whatever the row's category."""
+    select = []
+    for col in columns:
+        if col in rule["columns"]:
+            low, high = float(rule["columns"][col]["min"]), float(rule["columns"][col]["max"])
+            select.append(f"CASE WHEN {col} NOT BETWEEN {low} AND {high} THEN NULL ELSE {col} END AS {col}")
+        else:
+            select.append(col)
+    con.execute(f"CREATE VIEW {table} AS SELECT {', '.join(select)} FROM {raw}")
 
 
 def _out_of_unit(rule):
@@ -76,6 +91,11 @@ def outlier_counts(con, defs, tables):
         if not defs.has(f"outlier_ranges.{table}"):
             continue
         rule = defs(f"outlier_ranges.{table}")
+        if "columns" in rule:
+            for col, r in rule["columns"].items():
+                counts[f"outliers.{table}.{col}.out_of_range"] = con.execute(
+                    f"SELECT count_if({col} NOT BETWEEN ? AND ?) FROM raw_{table}", [r["min"], r["max"]]).fetchone()[0]
+            continue
         category, value = rule["category_column"], rule["value_column"]
         found = dict((row[0], row[1:]) for row in con.execute(f"""
             SELECT r.category,

@@ -5,5 +5,8 @@
   "timezone": "US/Central",
   "clif_version": "3.0.0",
   "small_cell_threshold": 11,
-  "redact_site_names": []
+  "redact_site_names": [],
+  "crrt_fluids": [
+    {"name": "FLUID_NAME", "contains_phosphate": false, "start_date": "2018-01-01", "end_date": null}
+  ]
 }

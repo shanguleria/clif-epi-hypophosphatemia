@@ -25,17 +25,22 @@ Used by `01_cohort`:
 | `renal_replacement_therapy` | `hospitalization_id`, `recorded_dttm`, `mode_category` | `mode_category` ∈ {`cvvh`, `cvvhd`, `cvvhdf`}; `avvh` in the sensitivity cohort |
 | `labs` | `hospitalization_id`, `lab_category`, `lab_value_numeric`, `reference_unit`, `lab_collect_dttm`, `lab_specimen_category` | `lab_category = phosphate`, `lab_specimen_category = plasma_blood` |
 
-Added by `02_covariates` (stage 1 of 4: demographics, body size, comorbidity):
+Added by `02_covariates` (stages 1–2 of 4: demographics, body size, comorbidity; CRRT, medications
+and fluids):
 
 | Table | Fields | Categorical values used |
 |---|---|---|
 | `patient` | `patient_id`, `sex_category`, `race_category`, `ethnicity_category` | reported as is |
 | `vitals` | `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value` | `weight_kg`, `height_cm` |
 | `hospital_diagnosis` | `hospitalization_id`, `diagnosis_code`, `diagnosis_code_format`, `poa_present` | `diagnosis_code_format = ICD10CM`, `poa_present = 1` |
+| `renal_replacement_therapy` | adds `dialysate_flow_rate`, `pre_filter_replacement_fluid_rate`, `post_filter_replacement_fluid_rate` | dose = their sum ÷ weight |
+| `medication_admin_continuous` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_regular`; `mar_action_group` ∈ {`administered`, `not_administered`} |
+| `medication_admin_intermittent` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_group`, `med_route_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_*` (9 categories), `med_group = phosphate_repletion`; routes `iv`, `enteral` |
+| `input` | `hospitalization_id`, `recorded_dttm`, `input_category`, `input_volume` | `enteral_nutrition`; all categories for fluid balance |
+| `output` | `hospitalization_id`, `recorded_dttm`, `output_category`, `output_value`, `output_unit` | all rows in `mL` for fluid balance |
 
-Later stages of 02, and 03, will add `respiratory_support`, `airway`, `mcs`,
-`medication_admin_continuous`, `medication_admin_intermittent`, `input` and `output`. This table
-grows as those steps are written.
+Later stages of 02, and 03, will add `respiratory_support`, `airway` and `mcs`. This table grows
+as those steps are written.
 
 ## Cohort identification
 
@@ -88,6 +93,30 @@ Edit `config/config.json`:
 | `redact_site_names` | Names that must never appear in pushed files (pre-push check) |
 | `dataset_version` | *Optional.* ETL or dataset release, recorded in provenance |
 | `output_root` | *Optional.* Output folder, relative to the config file. Default: the project's `output/` |
+| `crrt_fluids` | *Optional.* CRRT fluids used at this site and when. See [CRRT fluids](#crrt-fluids) |
+
+### CRRT fluids
+
+CLIF records CRRT rates and modes but not which commercial fluid was hung. Each site therefore
+lists its fluids in `config/config.json`, with the dates each was in use:
+
+```json
+"crrt_fluids": [
+  {"name": "Fluid without phosphate", "contains_phosphate": false, "start_date": "2018-01-01", "end_date": "2022-07-01"},
+  {"name": "Fluid with phosphate",    "contains_phosphate": true,  "start_date": "2022-07-01", "end_date": null}
+]
+```
+
+- `02_covariates` matches each patient's CRRT start date, in the site timezone, to the entries whose
+  dates cover it. It writes `crrt_fluid` (the names, joined if several were in use) and
+  `crrt_fluid_contains_phosphate` (true if any of them contains phosphate).
+- `end_date: null` means still in use. The end date itself is excluded, so one fluid's end date can
+  be the next one's start date.
+- List fluids used side by side as separate entries with overlapping dates.
+- If the key is absent, the pipeline still runs and both columns are missing.
+
+Ask the site's CRRT pharmacist or nephrology team which fluids were used over the study period, and
+when the site switched between them.
 
 `config/definitions.yaml` holds the study definitions and is identical at every site. Do not edit it
 per site.
@@ -140,7 +169,7 @@ case. The test runs the pipeline on those fixtures and checks every result again
 | Step | Language | Description |
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
-| `02_covariates` | Python | *In progress.* Covariates at t0, one row per cohort row. Done: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes. To come: CRRT dose and fluids, severity, respiratory |
+| `02_covariates` | Python | *In progress.* Covariates at t0, one row per cohort row. Done: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`). To come: severity, respiratory |
 | `03_outcomes` | Python | *Stub.* Hypophosphatemia, phosphate repletion, respiratory and hospital outcomes |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 

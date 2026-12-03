@@ -1,6 +1,6 @@
 # Shared study definitions: identical at every site. Site-specific settings live in config.json.
 # Every key here must be read by some step; tests/test_all.py fails on one that is not.
-definition_version: "0.4.0"
+definition_version: "0.5.0"
 clif_version: "3.0.0"
 # CLIF 3.0 is unreleased; table and vocabulary names are pinned to this commit of the 3.0 branch.
 clif_spec_ref: "Common-Longitudinal-ICU-data-Format/CLIF@3ee2e0292d55017506d247deacc4edf5a1d0054d"
@@ -17,7 +17,8 @@ tables:
     columns: [hospitalization_id, in_dttm, out_dttm, location_category]
   renal_replacement_therapy:
     file: renal_replacement_therapy
-    columns: [hospitalization_id, recorded_dttm, mode_category]
+    columns: [hospitalization_id, recorded_dttm, mode_category, dialysate_flow_rate,
+              pre_filter_replacement_fluid_rate, post_filter_replacement_fluid_rate]
     rename: {}
   labs:
     file: labs
@@ -32,11 +33,61 @@ tables:
   hospital_diagnosis:
     file: hospital_diagnosis
     columns: [hospitalization_id, diagnosis_code, diagnosis_code_format, poa_present]
+  medication_admin_continuous:
+    file: medication_admin_continuous
+    columns: [hospitalization_id, admin_dttm, med_category, med_dose, med_dose_unit, mar_action_group]
+  medication_admin_intermittent:
+    file: medication_admin_intermittent
+    columns: [hospitalization_id, admin_dttm, med_category, med_group, med_route_category, med_dose,
+              med_dose_unit, mar_action_group]
+  input:
+    file: input
+    columns: [hospitalization_id, recorded_dttm, input_category, input_volume]
+  output:
+    file: output
+    columns: [hospitalization_id, recorded_dttm, output_category, output_value, output_unit]
 
-# The loader sets values outside [min, max] to NULL, and for labs also values whose reference_unit
-# differs from `unit` (compared lower-case). The row is kept. Ranges are clifpy 0.4.9's
-# schemas/outlier_config.yaml, for the categories this study reads; add one with each new category.
+# The loader sets values outside [min, max] to NULL, and where `unit` is given also values in
+# another unit (compared lower-case). The row is kept. Ranges are either per category of one value
+# column, or per column (`columns:`). Labs, vitals and CRRT rates are clifpy 0.4.9's
+# schemas/outlier_config.yaml; medication, input and output ranges are the researcher's (clifpy has
+# none). Add a range with each new category.
 outlier_ranges:
+  renal_replacement_therapy:
+    columns:
+      dialysate_flow_rate: {min: 0, max: 10000}
+      pre_filter_replacement_fluid_rate: {min: 0, max: 10000}
+      post_filter_replacement_fluid_rate: {min: 0, max: 10000}
+  medication_admin_continuous:
+    category_column: med_category
+    value_column: med_dose
+    unit_column: med_dose_unit
+    ranges:
+      insulin_regular: {min: 0, max: 500, unit: units/hr}
+  medication_admin_intermittent:
+    category_column: med_category
+    value_column: med_dose
+    unit_column: med_dose_unit
+    ranges:
+      insulin_aspart: {min: 0, max: 500, unit: units}
+      insulin_degludec: {min: 0, max: 500, unit: units}
+      insulin_detemir: {min: 0, max: 500, unit: units}
+      insulin_glargine: {min: 0, max: 500, unit: units}
+      insulin_glulisine: {min: 0, max: 500, unit: units}
+      insulin_lispro: {min: 0, max: 500, unit: units}
+      insulin_nph: {min: 0, max: 500, unit: units}
+      insulin_regular: {min: 0, max: 500, unit: units}
+      insulin_other: {min: 0, max: 500, unit: units}
+      potassium_phosphate: {min: 0, max: 100, unit: mmol}
+      potassium_sodium_phosphate: {min: 0, max: 100, unit: mmol}
+      sodium_glycerophosphate: {min: 0, max: 100, unit: mmol}
+      sodium_phosphate: {min: 0, max: 100, unit: mmol}
+  input:
+    columns:
+      input_volume: {min: 0, max: 10000}
+  output:
+    columns:
+      output_value: {min: 0, max: 10000}
   labs:
     category_column: lab_category
     value_column: lab_value_numeric
@@ -128,3 +179,34 @@ covariates:
     - [diabetes_uncomplicated, diabetes_complicated]
     - [mild_liver_disease, moderate_severe_liver_disease]
     - [any_malignancy, metastatic_solid_tumor]
+  # Stage 2: CRRT, medications and fluids.
+  crrt_dose:
+    # Dose = (dialysate + pre- and post-filter replacement rates) / weight, mL/kg/h. UF is not used.
+    # Each record's rates hold until the next record, CRRT end, or this many hours.
+    rate_carry_forward_max_hours: 24
+    # Time-weighted mean dose over t0 to t0 + each of these, cut at CRRT end.
+    windows_hours: [24, 48, 72]
+  medications:
+    administered_action_group: administered
+    not_administered_action_group: not_administered
+    # A continuous rate holds until the next row of that medication, a not-administered row, or
+    # this many hours.
+    infusion_carry_forward_max_hours: 24
+    tpn_categories: [tpn]
+    insulin_infusion_categories: [insulin_regular]
+    insulin_intermittent_categories: [insulin_aspart, insulin_degludec, insulin_detemir, insulin_glargine,
+                                      insulin_glulisine, insulin_lispro, insulin_nph, insulin_regular,
+                                      insulin_other]
+  # Repletion window: this many hours before t0 to phosphate_window_end. The pre-t0 part is also
+  # reported alone.
+  phosphate_repletion:
+    med_group: phosphate_repletion
+    lookback_before_t0_hours: 72
+    route_iv: iv
+    route_enteral: enteral
+  enteral_nutrition_categories: [enteral_nutrition]
+  # 24 h blocks counted from t0, from this many days before t0 to the block containing CRRT end.
+  # Input is every input row; output is every output row in `output_unit`.
+  daily_fluids:
+    days_before_t0: 3
+    output_unit: ml

@@ -122,10 +122,15 @@ class Step:
         """A small table built from Python values, such as a code list from definitions.yaml.
         `columns` maps column name -> SQL type; `rows` is a list of tuples in that order."""
         self.con.execute(f"CREATE TEMP TABLE {name} ({', '.join(f'{c} {t}' for c, t in columns.items())})")
-        self.con.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(columns))})", rows)
+        if rows:
+            self.con.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(columns))})", rows)
 
     def count(self, relation, **params):
         return self.con.execute(f"SELECT count(*) FROM {relation}", params).fetchone()[0]
+
+    def save(self, table):
+        """Write a patient-level table to intermediate_phi/<step>/<table>.parquet."""
+        self.con.table(table).write_parquet(str(self.phi_dir / f"{table}.parquet"))
 
     def columns(self, table):
         return [row[0] for row in self.con.execute(f"DESCRIBE {table}").fetchall()]
@@ -134,7 +139,7 @@ class Step:
         """Patient-level table -> intermediate_phi; suppressed counts, provenance, log -> final_no_phi.
         Counts of values the loader blanked as outliers are appended to `counts`."""
         counts = {**counts, **outlier_counts(self.con, self.defs, self.tables)}
-        self.con.table(output_table).write_parquet(str(self.phi_dir / f"{output_table}.parquet"))
+        self.save(output_table)
 
         threshold = int(self.cfg["small_cell_threshold"])
         shown = {k: suppress(v, threshold) for k, v in counts.items()}
