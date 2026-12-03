@@ -14,7 +14,6 @@ import duckdb
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "code"), str(ROOT / "code" / "dev")]
 import make_synthetic as syn  # noqa: E402
-from utils import Definitions  # noqa: E402
 
 DEV_CFG = ROOT / "dev_data" / "config.dev.json"
 OUT = ROOT / "dev_data" / "output"
@@ -71,19 +70,14 @@ prov = json.loads((OUT / "final_no_phi/01_cohort/provenance.json").read_text())
 check("provenance block complete",
       {"site_id", "code_version", "clif_version", "clif_spec_ref", "definition_version", "generated"} <= set(prov), prov)
 
-used = set()
-for f in (OUT / "final_no_phi/logs").glob("*.defs_used.json"):
-    used |= set(json.loads(f.read_text()))
-unread = Definitions().all_keys() - used
-check("every definitions.yaml key is read by a step", not unread, sorted(unread))
-
 # Same tables with naive local timestamps (as CSV-era sites ship them) must give the same cohort.
 naive = ROOT / "dev_data" / "clif_naive"
 naive.mkdir(exist_ok=True)
 for p in (ROOT / "dev_data" / "clif").glob("*.parquet"):
-    con.execute(f"""COPY (SELECT * REPLACE ({', '.join(
-        f"timezone('US/Central', {c}) AS {c}" for c, ty in con.execute(f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('{p}'))").fetchall()
-        if ty.startswith('TIMESTAMP WITH'))}) FROM read_parquet('{p}')) TO '{naive / p.name}' (FORMAT parquet)""")
+    types = con.execute(f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM read_parquet('{p}'))").fetchall()
+    local = [f"timezone('US/Central', {c}) AS {c}" for c, ty in types if ty.startswith("TIMESTAMP WITH")]
+    select = f"SELECT * REPLACE ({', '.join(local)})" if local else "SELECT *"
+    con.execute(f"COPY ({select} FROM read_parquet('{p}')) TO '{naive / p.name}' (FORMAT parquet)")
 naive_cfg = ROOT / "dev_data" / "config.naive.json"
 naive_cfg.write_text(json.dumps({**json.loads(DEV_CFG.read_text()), "data_directory": str(naive),
                                  "output_root": "output_naive"}))

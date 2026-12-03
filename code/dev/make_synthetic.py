@@ -2,7 +2,7 @@
 
     .venv/bin/python code/dev/make_synthetic.py
 
-EXPECTED is the ground truth tests/test_01_cohort.py checks the pipeline against.
+EXPECTED (01) and COVARIATES (02) are the ground truth the tests check the pipeline against.
 """
 import json
 from datetime import datetime, timedelta, timezone
@@ -19,10 +19,13 @@ def t(h):
     return T + timedelta(hours=h)
 
 
-hosp, adt, rrt, labs = [], [], [], []
+hosp, adt, rrt, labs, vitals, dx = [], [], [], [], [], []
+patients = {}
 
 
 def add_hosp(pid, hid, age, admit=0, icu=((2, 300, "icu"),), disch=400):
+    patients.setdefault(pid, dict(patient_id=pid, sex_category="male", race_category="white",
+                                  ethnicity_category="non_hispanic"))
     hosp.append(dict(patient_id=pid, hospitalization_id=hid, admission_dttm=t(admit),
                      discharge_dttm=t(disch), age_at_admission=age, discharge_category="home"))
     adt.append(dict(hospitalization_id=hid, in_dttm=t(admit), out_dttm=t(icu[0][0]), location_category="ed"))
@@ -35,9 +38,18 @@ def add_rrt(hid, start, end, mode):
         rrt.append(dict(hospitalization_id=hid, recorded_dttm=t(h), mode_category=mode, blood_flow_rate=200.0))
 
 
-def add_phos(hid, at, value, specimen="plasma_blood"):
-    labs.append(dict(hospitalization_id=hid, lab_category="phosphate", lab_value_numeric=value,
+def add_phos(hid, at, value, specimen="plasma_blood", unit="mg/dl"):
+    labs.append(dict(hospitalization_id=hid, lab_category="phosphate", lab_value_numeric=value, reference_unit=unit,
                      lab_collect_dttm=t(at), lab_result_dttm=t(at + 1), lab_specimen_category=specimen))
+
+
+def add_vital(hid, at, category, value):
+    vitals.append(dict(hospitalization_id=hid, recorded_dttm=t(at), vital_category=category, vital_value=value))
+
+
+def add_dx(hid, code, poa=1, code_format="ICD10CM"):
+    dx.append(dict(hospitalization_id=hid, diagnosis_code=code, diagnosis_code_format=code_format,
+                   diagnosis_primary=0, poa_present=poa))
 
 
 # p01 typical, long admission: included, baseline present, follow-up cut at t0 + 28 d
@@ -80,6 +92,67 @@ add_hosp("p15", "h15", 58); add_rrt("h15", 100, 110, "cvvh"); add_phos("h15", 5,
 add_hosp("p16", "h16", 47); add_rrt("h16", 10, 20, "avvh"); add_phos("h16", 5, 3.0)
 # p17 avvh, then cvvhdf after a 30 h gap: primary indexes at the cvvhdf start, with_avvh at the avvh start
 add_hosp("p17", "h17", 52); add_rrt("h17", 10, 20, "avvh"); add_rrt("h17", 50, 60, "cvvhdf"); add_phos("h17", 5, 3.0)
+# Phosphate outliers, blanked by the loader so they neither exclude nor count as a baseline:
+# p03 out of range (still no baseline); p12 low value in mmol/l (not excluded); p13 out of range
+add_phos("h03", 5, 99.0); add_phos("h12", 66, 0.8, unit="mmol/l"); add_phos("h13", 66, 25.0)
+
+# 02 covariates. Patients not listed below have default demographics and no vitals or diagnoses.
+# p01 weight and height before t0; MI, complicated + uncomplicated diabetes (hierarchy), ESRD via N18.6;
+#     a metastatic code not present on admission (ignored)
+patients["p01"].update(sex_category="female", race_category="black_or_african_american", ethnicity_category="hispanic")
+add_vital("h01", 5, "weight_kg", 80.0); add_vital("h01", 5, "height_cm", 175.0)
+add_dx("h01", "I21.4"); add_dx("h01", "E11.22"); add_dx("h01", "E11.9"); add_dx("h01", "N18.6"); add_dx("h01", "C78.00", poa=0)
+# p05 implausible weight before t0 and implausible height (dropped); weight only after t0 (first recorded);
+#     two heights (median); mild + severe liver disease (hierarchy); an ICD-9 code (ignored)
+add_vital("h05", 45, "weight_kg", 1500.0); add_vital("h05", 100, "weight_kg", 90.0)
+add_vital("h05", 3, "height_cm", 160.0); add_vital("h05", 4, "height_cm", 30.0); add_vital("h05", 120, "height_cm", 170.0)
+add_dx("h05", "K70.30"); add_dx("h05", "K72.10"); add_dx("h05", "585.6", code_format="ICD9CM")
+# p11 no patient row: demographics missing
+del patients["p11"]
+# p13 codes exist but none present on admission: Charlson 0 and ESRD false, not missing
+add_dx("h13", "I21.4", poa=0)
+# p15 weight outside the 72 h lookback, inside it, and after t0; no height; undotted and lower-case codes;
+#     ESRD via Z99.2; malignancy + metastatic (hierarchy)
+add_vital("h15", 5, "weight_kg", 70.0); add_vital("h15", 90, "weight_kg", 72.0); add_vital("h15", 105, "weight_kg", 74.0)
+add_dx("h15", "Z992"); add_dx("h15", "c79.51"); add_dx("h15", "C34.90")
+# p17 two weights between its two t0s: primary (t0 50) takes the later one, with_avvh (t0 10) has none
+#     before t0 and takes the first recorded
+add_vital("h17", 30, "weight_kg", 60.0); add_vital("h17", 45, "weight_kg", 65.0); add_vital("h17", 30, "height_cm", 180.0)
+
+_NONE = dict(weight_kg=None, weight_source=None, height_cm=None, bmi=None, esrd=None, charlson_index=None)
+_DEFAULT = dict(sex_category="male", race_category="white", ethnicity_category="non_hispanic")
+_SAME_IN_BOTH = {
+    "p01": dict(age=60, sex_category="female", race_category="black_or_african_american", ethnicity_category="hispanic",
+                weight_kg=80.0, weight_source="before_t0", height_cm=175.0, bmi=80 / 1.75 ** 2, esrd=True, charlson_index=5),
+    "p03": dict(age=18, **_DEFAULT, **_NONE),
+    "p05": dict(age=55, **_DEFAULT, weight_kg=90.0, weight_source="first_recorded", height_cm=165.0,
+                bmi=90 / 1.65 ** 2, esrd=False, charlson_index=3),
+    "p11": dict(age=33, sex_category=None, race_category=None, ethnicity_category=None, **_NONE),
+    "p13": dict(age=62, **_DEFAULT, **{**_NONE, "esrd": False, "charlson_index": 0}),
+    "p15": dict(age=58, **_DEFAULT, **{**_NONE, "weight_kg": 72.0, "weight_source": "before_t0",
+                                       "esrd": True, "charlson_index": 8}),
+}
+_P17 = dict(age=52, **_DEFAULT, height_cm=180.0, esrd=None, charlson_index=None)
+# (cohort_definition, patient_id): expected covariates
+COVARIATES = {
+    **{(d, pid): v for d in ("primary", "with_avvh") for pid, v in _SAME_IN_BOTH.items()},
+    ("primary", "p17"): dict(**_P17, weight_kg=65.0, weight_source="before_t0", bmi=65 / 1.8 ** 2),
+    ("with_avvh", "p17"): dict(**_P17, weight_kg=60.0, weight_source="first_recorded", bmi=60 / 1.8 ** 2),
+}
+COVARIATE_COUNTS = {
+    "outliers.vitals.weight_kg.out_of_range": 1,
+    "outliers.vitals.height_cm.out_of_range": 1,
+    "primary.patients": 12,
+    "primary.weight_source.before_t0": 3,
+    "primary.weight_source.first_recorded": 1,
+    "primary.missing.weight_kg": 8,
+    "primary.missing.charlson_index": 8,
+    "with_avvh.patients": 13,
+    "with_avvh.weight_source.before_t0": 2,
+    "with_avvh.weight_source.first_recorded": 2,
+    "with_avvh.missing.weight_kg": 9,
+    "with_avvh.missing.charlson_index": 9,
+}
 
 # patient_id: (hospitalization_id, t0 h, crrt_end h, phosphate_window_end h, followup_end h,
 #              icu_in h, has_baseline)
@@ -112,6 +185,8 @@ EXPECTED = {
         "with_avvh.excluded_hypophosphatemia_before_crrt": 1,
         "with_avvh.cohort_patients": 13,
         "with_avvh.cohort_without_baseline_phosphate": 3,
+        "outliers.labs.phosphate.out_of_range": 2,
+        "outliers.labs.phosphate.wrong_unit": 1,
     },
     "cohort": {
         "primary": PRIMARY,
@@ -125,7 +200,8 @@ EXPECTED = {
 def main():
     data = DEV / "clif"
     data.mkdir(parents=True, exist_ok=True)
-    for name, rows in [("hospitalization", hosp), ("adt", adt), ("renal_replacement_therapy", rrt), ("labs", labs)]:
+    for name, rows in [("hospitalization", hosp), ("adt", adt), ("renal_replacement_therapy", rrt), ("labs", labs),
+                       ("patient", list(patients.values())), ("vitals", vitals), ("hospital_diagnosis", dx)]:
         pd.DataFrame(rows).to_parquet(data / f"clif_{name}.parquet", index=False)
     (DEV / "config.dev.json").write_text(json.dumps({
         "site": "SYNTHETIC", "data_directory": str(data), "filetype": "parquet", "timezone": "US/Central",

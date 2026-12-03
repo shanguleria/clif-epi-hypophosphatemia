@@ -54,10 +54,8 @@ step.table("icu_stay", """
 """, icu=cohort["icu_location_category"], gap=timedelta(hours=cohort["icu_merge_gap_hours"]),
      bridge=cohort["icu_bridge_location_categories"])
 
-step.table("crrt_definition", """
-    SELECT unnest($definitions::VARCHAR[]) AS cohort_definition, unnest($modes::VARCHAR[]) AS mode_category
-""", definitions=[name for name, modes in cohort["crrt_modes"].items() for _ in modes],
-     modes=[mode for modes in cohort["crrt_modes"].values() for mode in modes])
+step.lookup("crrt_definition", {"cohort_definition": "VARCHAR", "mode_category": "VARCHAR"},
+            [(name, mode) for name, modes in cohort["crrt_modes"].items() for mode in modes])
 
 step.table("crrt_episode", """
     WITH crrt_rows AS (

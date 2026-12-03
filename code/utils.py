@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from clif_load import connect
+from clif_load import connect, outlier_counts
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG = ROOT / "config" / "config.json"
@@ -49,6 +49,13 @@ class Definitions:
             node = node[key]
         return node
 
+    def has(self, dotted):
+        try:
+            self._get(dotted)
+            return True
+        except (KeyError, TypeError):
+            return False
+
     def __call__(self, dotted):
         node = self._get(dotted)
         self.used |= _leaves(node, dotted)
@@ -89,7 +96,9 @@ class Step:
     """Everything a pipeline step shares: config, definitions, output folders and a DuckDB connection
     with the named CLIF tables as views. `finish` writes the outputs every step produces."""
 
-    def __init__(self, script_file, tables):
+    def __init__(self, script_file, tables, upstream=None):
+        """`tables`: CLIF tables to expose. `upstream`: {table: step} for earlier steps' patient-level
+        outputs, read from intermediate_phi/<step>/<table>.parquet."""
         self.name = Path(script_file).stem
         self.cfg = load_config()
         self.defs = Definitions()
@@ -98,16 +107,33 @@ class Step:
             raise SystemExit(f"config clif_version {self.cfg['clif_version']} but this pipeline targets "
                              f"CLIF {target}; refusing to run against tables of another major version")
         self.phi_dir, self.share_dir, self.log_dir = step_dirs(script_file, self.cfg)
+        self.tables = tables
         self.con = connect(self.cfg, self.defs, tables)
+        for table, source_step in (upstream or {}).items():
+            path = Path(self.cfg["output_root"]) / "intermediate_phi" / source_step / f"{table}.parquet"
+            if not path.is_file():
+                raise FileNotFoundError(f"{path} missing: run {source_step} first")
+            self.con.read_parquet(str(path)).create_view(table)
 
     def table(self, name, sql, **params):
         self.con.execute(f"CREATE TEMP TABLE {name} AS {sql}", params)
 
+    def lookup(self, name, columns, rows):
+        """A small table built from Python values, such as a code list from definitions.yaml.
+        `columns` maps column name -> SQL type; `rows` is a list of tuples in that order."""
+        self.con.execute(f"CREATE TEMP TABLE {name} ({', '.join(f'{c} {t}' for c, t in columns.items())})")
+        self.con.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(columns))})", rows)
+
     def count(self, relation, **params):
         return self.con.execute(f"SELECT count(*) FROM {relation}", params).fetchone()[0]
 
+    def columns(self, table):
+        return [row[0] for row in self.con.execute(f"DESCRIBE {table}").fetchall()]
+
     def finish(self, output_table, counts):
-        """Patient-level table -> intermediate_phi; suppressed counts, provenance, log -> final_no_phi."""
+        """Patient-level table -> intermediate_phi; suppressed counts, provenance, log -> final_no_phi.
+        Counts of values the loader blanked as outliers are appended to `counts`."""
+        counts = {**counts, **outlier_counts(self.con, self.defs, self.tables)}
         self.con.table(output_table).write_parquet(str(self.phi_dir / f"{output_table}.parquet"))
 
         threshold = int(self.cfg["small_cell_threshold"])
@@ -125,10 +151,10 @@ class Step:
         }
         (self.share_dir / "provenance.json").write_text(json.dumps(provenance, indent=2) + "\n")
 
-        columns = self.con.execute(f"SELECT column_name, column_type FROM (DESCRIBE {output_table})").fetchall()
+        column_types = self.con.execute(f"SELECT column_name, column_type FROM (DESCRIBE {output_table})").fetchall()
         log = [f"{self.name} ok",
                *(f"count {k} = {v}" for k, v in shown.items()),
-               *(f"column {c}: {t}" for c, t in columns),
+               *(f"column {c}: {t}" for c, t in column_types),
                *(f"definition {k} = {json.dumps(v)}" for k, v in self.defs.used_values().items())]
         (self.log_dir / f"{self.name}.log").write_text("\n".join(log) + "\n")
         (self.log_dir / f"{self.name}.defs_used.json").write_text(json.dumps(sorted(self.defs.used), indent=2) + "\n")

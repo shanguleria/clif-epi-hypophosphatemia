@@ -30,7 +30,7 @@
 - Never read real data or anything under `output/intermediate_phi/`, and never run code in this
   folder: the execution guard blocks it. Hand the researcher the exact command.
 - Synthetic tests are safe for the researcher to run via `!`:
-  `cd ~/Desktop/Research/CLIF/CRRT/hypophosphatemia/clif-epi-hypophosphatemia && .venv/bin/python tests/test_01_cohort.py`
+  `cd ~/Desktop/Research/CLIF/CRRT/hypophosphatemia/clif-epi-hypophosphatemia && .venv/bin/python tests/test_all.py`
 - Real runs happen in the researcher's own Terminal, and only once this site has CLIF 3.0 tables.
   `config/config.json` stays at 2.1.0 until then, and the pipeline refuses to run on it.
 - Keep handed-over command lines short. Long lines wrap when copied and break.

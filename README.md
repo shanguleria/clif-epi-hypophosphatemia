@@ -23,11 +23,19 @@ Used by `01_cohort`:
 | `hospitalization` | `patient_id`, `hospitalization_id`, `admission_dttm`, `discharge_dttm`, `age_at_admission`, `discharge_category` | |
 | `adt` | `hospitalization_id`, `in_dttm`, `out_dttm`, `location_category` | `location_category = icu`; `procedural`, `radiology` bridge ICU rows |
 | `renal_replacement_therapy` | `hospitalization_id`, `recorded_dttm`, `mode_category` | `mode_category` ∈ {`cvvh`, `cvvhd`, `cvvhdf`}; `avvh` in the sensitivity cohort |
-| `labs` | `hospitalization_id`, `lab_category`, `lab_value_numeric`, `lab_collect_dttm`, `lab_specimen_category` | `lab_category = phosphate`, `lab_specimen_category = plasma_blood` |
+| `labs` | `hospitalization_id`, `lab_category`, `lab_value_numeric`, `reference_unit`, `lab_collect_dttm`, `lab_specimen_category` | `lab_category = phosphate`, `lab_specimen_category = plasma_blood` |
 
-Steps 02–03 will add `patient`, `vitals`, `respiratory_support`, `airway`, `mcs`,
-`medication_admin_continuous`, `medication_admin_intermittent`, `output` and `hospital_diagnosis`.
-This table grows as those steps are written.
+Added by `02_covariates` (stage 1 of 4: demographics, body size, comorbidity):
+
+| Table | Fields | Categorical values used |
+|---|---|---|
+| `patient` | `patient_id`, `sex_category`, `race_category`, `ethnicity_category` | reported as is |
+| `vitals` | `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value` | `weight_kg`, `height_cm` |
+| `hospital_diagnosis` | `hospitalization_id`, `diagnosis_code`, `diagnosis_code_format`, `poa_present` | `diagnosis_code_format = ICD10CM`, `poa_present = 1` |
+
+Later stages of 02, and 03, will add `respiratory_support`, `airway`, `mcs`,
+`medication_admin_continuous`, `medication_admin_intermittent`, `input` and `output`. This table
+grows as those steps are written.
 
 ## Cohort identification
 
@@ -52,8 +60,14 @@ This table grows as those steps are written.
 - **Outputs:** patient-level parquet in `output/intermediate_phi/`. In `output/final_no_phi/`:
   small-cell-suppressed CSV counts, a provenance JSON per step, and logs.
 
+**Outliers.** The loader sets values outside the ranges in `outlier_ranges`
+(`config/definitions.yaml`) to NULL before any step sees them, and keeps the row. For labs it also
+blanks values whose `reference_unit` differs from the expected unit. The ranges are clifpy 0.4.9's
+(`schemas/outlier_config.yaml`), reimplemented because clifpy can't load CLIF 3.0 tables. Each
+step's `counts.csv` reports the number of values blanked per table and category.
+
 All thresholds, windows and vocabularies live in `config/definitions.yaml`. Every key in that file is
-read by some step, and `tests/test_01_cohort.py` fails if one is not.
+read by some step, and `tests/test_all.py` fails if one is not.
 
 ## Configuration
 
@@ -118,7 +132,7 @@ Windows (PowerShell):
 case. The test runs the pipeline on those fixtures and checks every result against the known answer.
 
 ```bash
-.venv/bin/python tests/test_01_cohort.py           # Windows: .venv\Scripts\python tests\test_01_cohort.py
+.venv/bin/python tests/test_all.py                 # Windows: .venv\Scripts\python tests\test_all.py
 ```
 
 ## Pipeline steps
@@ -126,7 +140,7 @@ case. The test runs the pipeline on those fixtures and checks every result again
 | Step | Language | Description |
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
-| `02_covariates` | Python | *Stub.* Baseline characteristics and illness severity in the 24 h before t0 |
+| `02_covariates` | Python | *In progress.* Covariates at t0, one row per cohort row. Done: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes. To come: CRRT dose and fluids, severity, respiratory |
 | `03_outcomes` | Python | *Stub.* Hypophosphatemia, phosphate repletion, respiratory and hospital outcomes |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 
@@ -149,7 +163,9 @@ clif-epi-hypophosphatemia/
 │   ├── 04_descriptive.R
 │   └── dev/make_synthetic.py      synthetic CLIF 3.0 fixtures
 ├── tests/
-│   └── test_01_cohort.py
+│   ├── test_all.py                runs every step's test, then checks every definition is used
+│   ├── test_01_cohort.py
+│   └── test_02_covariates.py
 ├── docs/                          planning notes and guides; local only, gitignored
 ├── references/                    literature PDFs; local only, gitignored
 └── output/
