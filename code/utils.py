@@ -107,13 +107,17 @@ class Step:
             raise SystemExit(f"config clif_version {self.cfg['clif_version']} but this pipeline targets "
                              f"CLIF {target}; refusing to run against tables of another major version")
         self.phi_dir, self.share_dir, self.log_dir = step_dirs(script_file, self.cfg)
-        self.tables = tables
-        self.con = connect(self.cfg, self.defs, tables)
+        self.requested = tables
+        self.con, self.tables = connect(self.cfg, self.defs, tables)
         for table, source_step in (upstream or {}).items():
             path = Path(self.cfg["output_root"]) / "intermediate_phi" / source_step / f"{table}.parquet"
             if not path.is_file():
                 raise FileNotFoundError(f"{path} missing: run {source_step} first")
             self.con.read_parquet(str(path)).create_view(table)
+
+    def loaded(self, table):
+        """False for an optional CLIF table this site does not have."""
+        return table in self.tables
 
     def table(self, name, sql, **params):
         self.con.execute(f"CREATE TEMP TABLE {name} AS {sql}", params)
@@ -158,6 +162,7 @@ class Step:
 
         column_types = self.con.execute(f"SELECT column_name, column_type FROM (DESCRIBE {output_table})").fetchall()
         log = [f"{self.name} ok",
+               *(f"table {t}: not provided by this site (optional)" for t in self.requested if t not in self.tables),
                *(f"count {k} = {v}" for k, v in shown.items()),
                *(f"column {c}: {t}" for c, t in column_types),
                *(f"definition {k} = {json.dumps(v)}" for k, v in self.defs.used_values().items())]

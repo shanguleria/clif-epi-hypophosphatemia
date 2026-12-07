@@ -3,8 +3,10 @@
     .venv/bin/python tests/test_02_covariates.py
 """
 import csv
+import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -25,8 +27,8 @@ def check(name, ok, detail=""):
     print(f"{'PASS' if ok else 'FAIL'}  {name}{'' if ok else f'  -> {detail}'}")
 
 
-def run_step(script):
-    env = {**os.environ, "CLIF_CONFIG": str(DEV_CFG)}
+def run_step(script, config=DEV_CFG):
+    env = {**os.environ, "CLIF_CONFIG": str(config)}
     return subprocess.run([sys.executable, str(ROOT / "code" / script)], env=env, capture_output=True, text=True)
 
 
@@ -76,6 +78,20 @@ for label, n in syn.COVARIATE_COUNTS.items():
     want = f"<{thr}" if 0 < n < thr else str(n)
     note = f" (true {n}, suppressed)" if want != str(n) else ""
     check(f"count {label} = {want}{note}", counts.get(label) == want, counts.get(label))
+
+# A site without the optional mcs table: 02 still runs, and ECMO is missing for everyone.
+no_mcs = ROOT / "dev_data" / "no_mcs"
+shutil.rmtree(no_mcs, ignore_errors=True)
+shutil.copytree(ROOT / "dev_data" / "clif", no_mcs / "clif", ignore=shutil.ignore_patterns("clif_mcs.*"))
+cfg = {**json.loads(DEV_CFG.read_text()), "data_directory": str(no_mcs / "clif"), "output_root": "output"}
+(no_mcs / "config.json").write_text(json.dumps(cfg))
+for script in ("01_cohort.py", "02_covariates.py"):
+    r = run_step(script, no_mcs / "config.json")
+    check(f"without mcs: {script} exits 0", r.returncode == 0, r.stderr[-2000:])
+ecmo = con.execute(f"SELECT count(*), count(ecmo) FROM read_parquet('{no_mcs / 'output/intermediate_phi/02_covariates/covariates.parquet'}')").fetchone()
+check("without mcs: ecmo missing for every patient", ecmo[0] > 0 and ecmo[1] == 0, ecmo)
+log = (no_mcs / "output/final_no_phi/logs/02_covariates.log").read_text()
+check("without mcs: log says the table was not provided", "table mcs: not provided" in log)
 
 print(f"\n{sum(results)} passed, {len(results) - sum(results)} failed")
 sys.exit(0 if all(results) else 1)

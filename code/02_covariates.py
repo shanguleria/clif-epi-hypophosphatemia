@@ -12,7 +12,7 @@ Stage 2: CRRT, medications and fluids. "Phosphate window" = t0 to phosphate_wind
    crrt_definition       qualifying modes per cohort definition, as in 01
    crrt_rates            index-episode CRRT records with their dose rate and how long it holds
 6. crrt_dose             modality; initial dose; time-weighted dose over each window, mL/kg/h
-   infusion              continuous TPN and insulin rates and how long each holds
+   infusion              continuous TPN, insulin and vasopressor rates and how long each holds
 7. medications           TPN, insulin infusion, intermittent insulin and total insulin units, phosphate window
 8. phosphate_repletion   any, mmol, mmol by route: lookback before t0 to the phosphate window end; and before t0 alone
 9. enteral_nutrition     any enteral nutrition in the phosphate window
@@ -20,7 +20,18 @@ Stage 2: CRRT, medications and fluids. "Phosphate window" = t0 to phosphate_wind
 11. daily_fluids         input, output and net per 24 h block from t0 (saved as its own file)
 12. fluid_balance        net balance over the blocks before t0
 
-13. covariates           1, 2, 4 and 6–10, 12 joined on (cohort_definition, patient_id)
+Stage 3: severity. "Window" = the 24 h before t0.
+13. map_before_t0        lowest MAP in the window
+    nee_drug, dose_unit_conversion   Goradia weights and unit conversions from definitions.yaml
+    vasopressor_rates    each vasopressor rate held in the window, as norepinephrine equivalents (NEE)
+14. vasopressors         highest total NEE in the window; 0 with no vasopressor, missing if a dose is unknown
+15. ecmo                 any ECMO record in the window; missing if the site has no mcs table
+    severity_labs_long   bilirubin and INR: highest in the window, else the last in the 72 h lookback
+16. severity_labs        the same, one column per lab, with where each value came from
+    creatinine_before_t0 plasma creatinine from admission to t0
+17. kdigo                lowest and highest creatinine before t0 and the KDIGO stage they give
+
+18. covariates           1, 2, 4, 6–10, 12 and 13–17 joined on (cohort_definition, patient_id)
 """
 from datetime import timedelta
 
@@ -28,7 +39,7 @@ from utils import Step
 
 step = Step(__file__, tables=["hospitalization", "patient", "vitals", "hospital_diagnosis",
                               "renal_replacement_therapy", "medication_admin_continuous",
-                              "medication_admin_intermittent", "input", "output"],
+                              "medication_admin_intermittent", "input", "output", "labs", "mcs"],
             upstream={"cohort": "01_cohort"})
 covariates = step.defs("covariates")
 body = covariates["body_size"]
@@ -208,15 +219,17 @@ step.table("crrt_dose", f"""
 
 step.lookup("infusion_med", {"med_category": "VARCHAR", "kind": "VARCHAR"},
             [(m, "tpn") for m in meds["tpn_categories"]]
-            + [(m, "insulin") for m in meds["insulin_infusion_categories"]])
+            + [(m, "insulin") for m in meds["insulin_infusion_categories"]]
+            + [(m, "vasoactive") for m in covariates["severity"]["norepinephrine_equivalents"]])
 step.lookup("intermittent_med", {"med_category": "VARCHAR", "kind": "VARCHAR"},
             [(m, "tpn") for m in meds["tpn_categories"]]
             + [(m, "insulin") for m in meds["insulin_intermittent_categories"]])
 
 # A not-administered row (e.g. stopped) sets the rate to 0 until the next row.
 step.table("infusion", """
-    SELECT c.cohort_definition, c.patient_id, k.kind, m.admin_dttm AS rate_from,
+    SELECT c.cohort_definition, c.patient_id, k.kind, m.med_category, m.admin_dttm AS rate_from,
            CASE WHEN m.mar_action_group = $given THEN m.med_dose ELSE 0 END AS rate,
+           lower(trim(m.med_dose_unit)) AS dose_unit,
            least(lead(m.admin_dttm) OVER (PARTITION BY c.cohort_definition, c.patient_id, m.med_category
                                           ORDER BY m.admin_dttm),
                  m.admin_dttm + $carry::INTERVAL) AS rate_until
@@ -365,6 +378,155 @@ step.table("fluid_balance", """
     GROUP BY cohort_definition, patient_id
 """)
 
+# Stage 3: severity over the window before t0.
+severity = covariates["severity"]
+window = timedelta(hours=severity["window_before_t0_hours"])
+
+step.table("map_before_t0", """
+    SELECT c.cohort_definition, c.patient_id, min(v.vital_value) AS map_min
+    FROM cohort c
+    LEFT JOIN vitals v ON v.hospitalization_id = c.hospitalization_id
+                      AND v.vital_category = $map
+                      AND v.recorded_dttm BETWEEN c.t0 - $window::INTERVAL AND c.t0
+    GROUP BY c.cohort_definition, c.patient_id
+""", map=severity["map_vital_category"], window=window)
+
+nee = severity["norepinephrine_equivalents"]
+conversions = severity["dose_unit_conversions"]
+vasopressor_ranges = step.defs("outlier_ranges.medication_admin_continuous.ranges")
+for drug, spec in nee.items():
+    convertible = {c["from"] for c in conversions if c["to"] == spec["reference_unit"]}
+    unconvertible = set(vasopressor_ranges[drug]["units"]) - convertible
+    if unconvertible:
+        raise ValueError(f"{drug}: no conversion to {spec['reference_unit']} for {sorted(unconvertible)}")
+step.lookup("nee_drug", {"med_category": "VARCHAR", "weight": "DOUBLE", "reference_unit": "VARCHAR"},
+            [(drug, spec["weight"], spec["reference_unit"]) for drug, spec in nee.items()])
+step.lookup("dose_unit_conversion", {"from_unit": "VARCHAR", "to_unit": "VARCHAR", "factor": "DOUBLE",
+                                     "divide_by_weight": "BOOLEAN"},
+            [(c["from"], c["to"], c["multiply"] / c["divide"], c["divide_by_weight"]) for c in conversions])
+
+# nee is NULL for a rate the loader blanked, or one in mcg/min or mg/hr when weight is missing; the
+# patient's NEE is then missing rather than understated.
+step.table("vasopressor_rates", """
+    SELECT i.cohort_definition, i.patient_id, i.med_category,
+           greatest(i.rate_from, c.t0 - $window::INTERVAL) AS rate_from, least(i.rate_until, c.t0) AS rate_until,
+           CASE WHEN i.rate = 0 THEN 0
+                ELSE i.rate * u.factor * d.weight / CASE WHEN u.divide_by_weight THEN s.weight_kg ELSE 1 END
+           END AS nee
+    FROM infusion i
+    JOIN cohort c USING (cohort_definition, patient_id)
+    JOIN body_size s USING (cohort_definition, patient_id)
+    JOIN nee_drug d ON d.med_category = i.med_category
+    LEFT JOIN dose_unit_conversion u ON u.from_unit = i.dose_unit AND u.to_unit = d.reference_unit
+    WHERE i.rate_from < c.t0 AND i.rate_until > c.t0 - $window::INTERVAL
+""", window=window)
+
+# The summed rate only changes when a rate starts, so its highest value is at one of those moments.
+step.table("vasopressors", """
+    WITH nee_at_each_start AS (
+        SELECT s.cohort_definition, s.patient_id, s.rate_from AS at, sum(r.nee) AS nee
+        FROM (SELECT DISTINCT cohort_definition, patient_id, rate_from FROM vasopressor_rates) s
+        JOIN vasopressor_rates r ON r.cohort_definition = s.cohort_definition AND r.patient_id = s.patient_id
+                                AND r.rate_from <= s.rate_from AND s.rate_from < r.rate_until
+        GROUP BY s.cohort_definition, s.patient_id, s.rate_from
+    ), unknown AS (
+        SELECT DISTINCT cohort_definition, patient_id FROM vasopressor_rates WHERE nee IS NULL
+    )
+    SELECT c.cohort_definition, c.patient_id,
+           CASE WHEN u.patient_id IS NULL THEN coalesce(max(n.nee), 0) END AS nee_max
+    FROM cohort c
+    LEFT JOIN nee_at_each_start n USING (cohort_definition, patient_id)
+    LEFT JOIN unknown u USING (cohort_definition, patient_id)
+    GROUP BY c.cohort_definition, c.patient_id, u.patient_id
+""")
+
+if step.loaded("mcs"):
+    step.table("ecmo", """
+        SELECT c.cohort_definition, c.patient_id,
+               EXISTS (SELECT 1
+                       FROM mcs m
+                       WHERE m.hospitalization_id = c.hospitalization_id
+                         AND m.support_category = $ecmo
+                         AND m.recorded_dttm BETWEEN c.t0 - $window::INTERVAL AND c.t0) AS ecmo
+        FROM cohort c
+    """, ecmo=severity["ecmo_support_category"], window=window)
+else:
+    step.table("ecmo", "SELECT cohort_definition, patient_id, NULL::BOOLEAN AS ecmo FROM cohort")
+
+step.lookup("severity_lab", {"lab_category": "VARCHAR"}, [(lab,) for lab in severity["labs"]])
+# Ties on the last collect time break on the higher value.
+step.table("severity_labs_long", """
+    WITH drawn AS (
+        SELECT c.cohort_definition, c.patient_id, l.lab_category, l.lab_collect_dttm, l.lab_value_numeric AS value,
+               l.lab_collect_dttm >= c.t0 - $window::INTERVAL AS in_window
+        FROM cohort c
+        JOIN labs l ON l.hospitalization_id = c.hospitalization_id
+                   AND l.lab_collect_dttm BETWEEN c.t0 - $fallback::INTERVAL AND c.t0
+        JOIN severity_lab s ON s.lab_category = l.lab_category
+        WHERE l.lab_value_numeric IS NOT NULL
+    )
+    SELECT cohort_definition, patient_id, lab_category,
+           CASE WHEN bool_or(in_window) THEN max(value) FILTER (WHERE in_window)
+                ELSE first(value ORDER BY lab_collect_dttm DESC, value DESC) END AS value,
+           CASE WHEN bool_or(in_window) THEN 'window' ELSE 'fallback' END AS source
+    FROM drawn
+    GROUP BY cohort_definition, patient_id, lab_category
+""", window=window, fallback=timedelta(hours=severity["lab_fallback_lookback_before_t0_hours"]))
+lab_columns = ",\n           ".join(
+    f"max(l.value) FILTER (WHERE l.lab_category = '{lab}') AS {lab}, "
+    f"max(l.source) FILTER (WHERE l.lab_category = '{lab}') AS {lab}_source"
+    for lab in severity["labs"])
+step.table("severity_labs", f"""
+    SELECT c.cohort_definition, c.patient_id,
+           {lab_columns}
+    FROM cohort c
+    LEFT JOIN severity_labs_long l USING (cohort_definition, patient_id)
+    GROUP BY c.cohort_definition, c.patient_id
+""")
+
+kdigo = severity["kdigo"]
+step.table("creatinine_before_t0", """
+    SELECT c.cohort_definition, c.patient_id, l.lab_collect_dttm AS collected, l.lab_value_numeric AS value
+    FROM cohort c
+    JOIN labs l ON l.hospitalization_id = c.hospitalization_id
+               AND l.lab_category = $creatinine
+               AND l.lab_specimen_category = $specimen
+               AND l.lab_collect_dttm BETWEEN c.admission_dttm AND c.t0
+    WHERE l.lab_value_numeric IS NOT NULL
+""", creatinine=kdigo["creatinine_lab_category"], specimen=kdigo["specimen_category"])
+
+step.table("kdigo", """
+    WITH range_before_t0 AS (
+        SELECT cohort_definition, patient_id, min(value) AS baseline, max(value) AS peak
+        FROM creatinine_before_t0
+        GROUP BY cohort_definition, patient_id
+    ), rose AS (
+        SELECT DISTINCT a.cohort_definition, a.patient_id
+        FROM creatinine_before_t0 a
+        JOIN creatinine_before_t0 b USING (cohort_definition, patient_id)
+        WHERE b.collected > a.collected
+          AND b.collected <= a.collected + $rise_within::INTERVAL
+          AND b.value - a.value >= $rise
+    ), criteria AS (
+        SELECT c.cohort_definition, c.patient_id, k.baseline, k.peak, m.esrd,
+               k.peak >= $ratio_1 * k.baseline OR r.patient_id IS NOT NULL AS stage_1_met
+        FROM cohort c
+        JOIN comorbidity m USING (cohort_definition, patient_id)
+        LEFT JOIN range_before_t0 k USING (cohort_definition, patient_id)
+        LEFT JOIN rose r USING (cohort_definition, patient_id)
+    )
+    SELECT cohort_definition, patient_id, baseline AS creatinine_baseline, peak AS creatinine_peak,
+           CASE WHEN esrd OR peak IS NULL THEN NULL
+                WHEN peak >= $ratio_3 * baseline THEN 3
+                WHEN stage_1_met AND peak >= $absolute_3 THEN 3
+                WHEN peak >= $ratio_2 * baseline THEN 2
+                WHEN stage_1_met THEN 1
+                ELSE 0 END AS kdigo_stage
+    FROM criteria
+""", rise_within=timedelta(hours=kdigo["stage_1_rise_within_hours"]), rise=kdigo["stage_1_rise_mg_dl"],
+     ratio_1=kdigo["stage_1_ratio"], ratio_2=kdigo["stage_2_ratio"], ratio_3=kdigo["stage_3_ratio"],
+     absolute_3=kdigo["stage_3_creatinine_mg_dl"])
+
 step.table("covariates", """
     SELECT *
     FROM demographics
@@ -376,6 +538,11 @@ step.table("covariates", """
     JOIN enteral_nutrition USING (cohort_definition, patient_id)
     JOIN crrt_fluid_at_t0 USING (cohort_definition, patient_id)
     JOIN fluid_balance USING (cohort_definition, patient_id)
+    JOIN map_before_t0 USING (cohort_definition, patient_id)
+    JOIN vasopressors USING (cohort_definition, patient_id)
+    JOIN ecmo USING (cohort_definition, patient_id)
+    JOIN severity_labs USING (cohort_definition, patient_id)
+    JOIN kdigo USING (cohort_definition, patient_id)
     ORDER BY cohort_definition, patient_id
 """)
 step.save("daily_fluids")
@@ -388,6 +555,12 @@ for name in definitions:
     for source in ("before_t0", "first_recorded"):
         counts[f"{name}.weight_source.{source}"] = step.count(
             f"covariates {where} AND weight_source = $source", name=name, source=source)
+    for lab in severity["labs"]:
+        counts[f"{name}.{lab}_source.fallback"] = step.count(
+            f"covariates {where} AND {lab}_source = 'fallback'", name=name)
+    for stage in range(4):
+        counts[f"{name}.kdigo_stage.{stage}"] = step.count(f"covariates {where} AND kdigo_stage = $stage",
+                                                          name=name, stage=stage)
     for column in step.columns("covariates"):
         if column not in ("cohort_definition", "patient_id"):
             counts[f"{name}.missing.{column}"] = step.count(f"covariates {where} AND {column} IS NULL", name=name)

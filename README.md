@@ -25,21 +25,23 @@ Used by `01_cohort`:
 | `renal_replacement_therapy` | `hospitalization_id`, `recorded_dttm`, `mode_category` | `mode_category` ∈ {`cvvh`, `cvvhd`, `cvvhdf`}; `avvh` in the sensitivity cohort |
 | `labs` | `hospitalization_id`, `lab_category`, `lab_value_numeric`, `reference_unit`, `lab_collect_dttm`, `lab_specimen_category` | `lab_category = phosphate`, `lab_specimen_category = plasma_blood` |
 
-Added by `02_covariates` (stages 1–2 of 4: demographics, body size, comorbidity; CRRT, medications
-and fluids):
+Added by `02_covariates` (stages 1–3 of 4: demographics, body size, comorbidity; CRRT, medications
+and fluids; severity):
 
 | Table | Fields | Categorical values used |
 |---|---|---|
 | `patient` | `patient_id`, `sex_category`, `race_category`, `ethnicity_category` | reported as is |
-| `vitals` | `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value` | `weight_kg`, `height_cm` |
+| `vitals` | `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value` | `weight_kg`, `height_cm`, `map` |
 | `hospital_diagnosis` | `hospitalization_id`, `diagnosis_code`, `diagnosis_code_format`, `poa_present` | `diagnosis_code_format = ICD10CM`, `poa_present = 1` |
 | `renal_replacement_therapy` | adds `dialysate_flow_rate`, `pre_filter_replacement_fluid_rate`, `post_filter_replacement_fluid_rate` | dose = their sum ÷ weight |
-| `medication_admin_continuous` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_regular`; `mar_action_group` ∈ {`administered`, `not_administered`} |
+| `medication_admin_continuous` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_regular`; vasopressors `norepinephrine`, `epinephrine`, `phenylephrine`, `dopamine`, `vasopressin`, `angiotensin_ii`; `mar_action_group` ∈ {`administered`, `not_administered`} |
 | `medication_admin_intermittent` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_group`, `med_route_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_*` (9 categories), `med_group = phosphate_repletion`; routes `iv`, `enteral` |
 | `input` | `hospitalization_id`, `recorded_dttm`, `input_category`, `input_volume` | `enteral_nutrition`; all categories for fluid balance |
 | `output` | `hospitalization_id`, `recorded_dttm`, `output_category`, `output_value`, `output_unit` | all rows in `mL` for fluid balance |
+| `labs` | as in 01 | `creatinine` (`plasma_blood`), `bilirubin_total`, `inr` |
+| `mcs` *(optional)* | `hospitalization_id`, `recorded_dttm`, `support_category` | `support_category = ecmo`. A site without this table gets ECMO as missing |
 
-Later stages of 02, and 03, will add `respiratory_support`, `airway` and `mcs`. This table grows
+Stage 4 of 02, and 03, will add `respiratory_support` and `airway`. This table grows
 as those steps are written.
 
 ## Cohort identification
@@ -67,8 +69,10 @@ as those steps are written.
 
 **Outliers.** The loader sets values outside the ranges in `outlier_ranges`
 (`config/definitions.yaml`) to NULL before any step sees them, and keeps the row. For labs it also
-blanks values whose `reference_unit` differs from the expected unit. The ranges are clifpy 0.4.9's
-(`schemas/outlier_config.yaml`), reimplemented because clifpy can't load CLIF 3.0 tables. Each
+blanks values whose `reference_unit` differs from the expected unit. Vasopressors have a range per
+dose unit, and a dose in any other unit is blanked. The ranges are clifpy 0.4.9's
+(`schemas/outlier_config.yaml`) where clifpy has one, reimplemented because clifpy can't load CLIF 3.0
+tables. Medication, input and output ranges clifpy lacks were set by the study team. Each
 step's `counts.csv` reports the number of values blanked per table and category.
 
 All thresholds, windows and vocabularies live in `config/definitions.yaml`. Every key in that file is
@@ -169,7 +173,7 @@ case. The test runs the pipeline on those fixtures and checks every result again
 | Step | Language | Description |
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
-| `02_covariates` | Python | *In progress.* Covariates at t0, one row per cohort row. Done: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`). To come: severity, respiratory |
+| `02_covariates` | Python | *In progress.* Covariates at t0, one row per cohort row. Done: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR and KDIGO stage before t0. To come: respiratory |
 | `03_outcomes` | Python | *Stub.* Hypophosphatemia, phosphate repletion, respiratory and hospital outcomes |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 

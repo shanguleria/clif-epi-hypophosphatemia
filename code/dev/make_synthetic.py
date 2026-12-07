@@ -20,7 +20,7 @@ def t(h):
 
 
 hosp, adt, rrt, labs, vitals, dx = [], [], [], [], [], []
-med_continuous, med_intermittent, fluid_in, fluid_out = [], [], [], []
+med_continuous, med_intermittent, fluid_in, fluid_out, mcs = [], [], [], [], []
 patients = {}
 
 
@@ -41,9 +41,13 @@ def add_rrt(hid, start, end, mode, dialysate=None, pre=None, post=None):
                         post_filter_replacement_fluid_rate=post))
 
 
-def add_phos(hid, at, value, specimen="plasma_blood", unit="mg/dl"):
-    labs.append(dict(hospitalization_id=hid, lab_category="phosphate", lab_value_numeric=value, reference_unit=unit,
+def add_lab(hid, at, category, value, unit="mg/dl", specimen="plasma_blood"):
+    labs.append(dict(hospitalization_id=hid, lab_category=category, lab_value_numeric=value, reference_unit=unit,
                      lab_collect_dttm=t(at), lab_result_dttm=t(at + 1), lab_specimen_category=specimen))
+
+
+def add_phos(hid, at, value, specimen="plasma_blood", unit="mg/dl"):
+    add_lab(hid, at, "phosphate", value, unit, specimen)
 
 
 def add_vital(hid, at, category, value):
@@ -73,6 +77,11 @@ def add_input(hid, at, category, volume):
 def add_output(hid, at, category, value, unit="mL"):
     fluid_out.append(dict(hospitalization_id=hid, recorded_dttm=t(at), output_category=category,
                           output_value=value, output_unit=unit))
+
+
+def add_mcs(hid, at, support):
+    mcs.append(dict(hospitalization_id=hid, recorded_dttm=t(at), support_category=support, setting_category="flow",
+                    setting_value=4.0))
 
 
 # p01 typical, long admission: included, baseline present, follow-up cut at t0 + 28 d
@@ -179,6 +188,53 @@ add_infusion("h13", 80, "insulin_regular", 900.0, "units/hr")
 # p15 phosphate dose out of range (blanked): no repletion
 add_dose("h15", 95, "sodium_phosphate", "phosphate_repletion", "iv", 150.0, "mmol")
 
+# 02 stage 3. Window = the 24 h before t0 (p01: hours -14 to 10, all of p01's admission before t0).
+# p01 MAP 70, 55, a 300 outlier (blanked) and 40 after t0: lowest 55
+add_vital("h01", 2, "map", 70.0); add_vital("h01", 8, "map", 55.0); add_vital("h01", 9, "map", 300.0)
+add_vital("h01", 11, "map", 40.0)
+# p01 NEE (weight 80): norepinephrine 0.1 mcg/kg/min at 2, 16 mcg/min (0.2) at 6; vasopressin 0.04 Units/min
+#     (0.1) at 4, stopped at 7; angiotensin II 20 ng/kg/min (0.2) at 9; phenylephrine after t0 ignored.
+#     Totals 0.1, 0.2, 0.3, 0.2, 0.4: highest 0.4
+add_infusion("h01", 2, "norepinephrine", 0.1, "mcg/kg/min"); add_infusion("h01", 6, "norepinephrine", 16.0, "mcg/min")
+add_infusion("h01", 4, "vasopressin", 0.04, "Units/min")
+add_infusion("h01", 7, "vasopressin", None, "units/min", action="not_administered")
+add_infusion("h01", 9, "angiotensin_ii", 20.0, "ng/kg/min"); add_infusion("h01", 12, "phenylephrine", 5.0, "mcg/kg/min")
+# p05 (t0 50, window 26-50) norepinephrine 0.05 from hour 20, held into the window; dopamine 5 (0.05) at 30: 0.1
+add_infusion("h05", 20, "norepinephrine", 0.05, "mcg/kg/min"); add_infusion("h05", 30, "dopamine", 5.0, "mcg/kg/min")
+# Unknown vasopressor dose, so NEE missing: p03 mcg/min with no weight; p13 vasopressin out of range (blanked);
+#     p15 norepinephrine in an unlisted unit (blanked)
+add_infusion("h03", 5, "norepinephrine", 10.0, "mcg/min"); add_infusion("h13", 60, "vasopressin", 0.5, "units/min")
+add_infusion("h15", 90, "norepinephrine", 5.0, "mcg/hr")
+# ECMO: p01 in the window; p03 30 h before t0 (outside); p05 an LVAD (not ECMO)
+add_mcs("h01", 5, "ecmo"); add_mcs("h03", -20, "ecmo"); add_mcs("h05", 40, "lvad")
+# Bilirubin and INR. p01 bilirubin 1.2, 2.5 and 3.0 after t0: 2.5; INR 1.1 and 1.4 (no units): 1.4, both in
+#     the window. p05 none in the window; two bilirubins at the same time in the 72 h fallback: the higher, 2.2.
+#     p15 (t0 100) bilirubin 100 in the window (blanked), 4.0 at 40 and 3.0 at 60 in the fallback: 3.0;
+#     9.0 at 20 is outside the fallback; INR 1.5 in the window
+add_lab("h01", 2, "bilirubin_total", 1.2); add_lab("h01", 8, "bilirubin_total", 2.5)
+add_lab("h01", 11, "bilirubin_total", 3.0)
+add_lab("h01", 5, "inr", 1.1, unit="(no units)"); add_lab("h01", 9, "inr", 1.4, unit="(no units)")
+add_lab("h05", 10, "bilirubin_total", 2.0); add_lab("h05", 10, "bilirubin_total", 2.2)
+add_lab("h15", 95, "bilirubin_total", 100.0); add_lab("h15", 40, "bilirubin_total", 4.0)
+add_lab("h15", 60, "bilirubin_total", 3.0); add_lab("h15", 20, "bilirubin_total", 9.0)
+add_lab("h15", 90, "inr", 1.5, unit="(no units)")
+# KDIGO from plasma creatinine, admission to t0 (lowest = baseline, highest = peak):
+# p01 2.0 -> 5.0 but ESRD: stage missing, values kept
+# p03 3.0 -> 4.2 in 6 h: ratio 1.4, but a 1.2 rise in 48 h and >= 4.0: stage 3
+# p05 1.0, 1.2, 2.1: ratio 2.1, stage 2. A urine creatinine of 10 and a plasma value after t0 are ignored
+# p11 a single 4.5: no rise, stage 0 (4.0 alone does not stage)
+# p13 1.0 -> 1.35 in 40 h: ratio 1.35, rise 0.35, stage 1
+# p17 1.0 at 5, 3.2 at 30: primary (t0 50) stage 3; with_avvh (t0 10) sees only 1.0, stage 0
+# p12 only a 25 mg/dl creatinine (blanked): missing
+add_lab("h01", 1, "creatinine", 2.0); add_lab("h01", 8, "creatinine", 5.0)
+add_lab("h03", 2, "creatinine", 3.0); add_lab("h03", 8, "creatinine", 4.2)
+add_lab("h05", 5, "creatinine", 1.0); add_lab("h05", 20, "creatinine", 1.2); add_lab("h05", 45, "creatinine", 2.1)
+add_lab("h05", 30, "creatinine", 10.0, specimen="urine"); add_lab("h05", 60, "creatinine", 0.5)
+add_lab("h11", 5, "creatinine", 4.5)
+add_lab("h13", 10, "creatinine", 1.0); add_lab("h13", 50, "creatinine", 1.35)
+add_lab("h17", 5, "creatinine", 1.0); add_lab("h17", 30, "creatinine", 3.2)
+add_lab("h12", 60, "creatinine", 25.0)
+
 # Site CRRT fluids (config.dev.json): fluid A until 2025-01-02, fluid B (phosphate) from then, by t0's
 # local date. t0 at hour 10 is 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
 CRRT_FLUIDS = [
@@ -229,6 +285,22 @@ for (_d, _pid), _v in COVARIATES.items():
     _v.update({**_STAGE2_NONE, **_STAGE2.get(_pid, {})})
 COVARIATES[("primary", "p17")].update(crrt_modality="cvvhdf", **_FLUID_B)
 COVARIATES[("with_avvh", "p17")].update(crrt_modality="avvh", **_FLUID_A)
+_STAGE3_NONE = dict(map_min=None, nee_max=0, ecmo=False, bilirubin_total=None, bilirubin_total_source=None, inr=None,
+                    inr_source=None, creatinine_baseline=None, creatinine_peak=None, kdigo_stage=None)
+_STAGE3 = {
+    "p01": dict(map_min=55.0, nee_max=0.4, ecmo=True, bilirubin_total=2.5, bilirubin_total_source="window", inr=1.4,
+                inr_source="window", creatinine_baseline=2.0, creatinine_peak=5.0),
+    "p03": dict(nee_max=None, creatinine_baseline=3.0, creatinine_peak=4.2, kdigo_stage=3),
+    "p05": dict(nee_max=0.1, bilirubin_total=2.2, bilirubin_total_source="fallback", creatinine_baseline=1.0,
+                creatinine_peak=2.1, kdigo_stage=2),
+    "p11": dict(creatinine_baseline=4.5, creatinine_peak=4.5, kdigo_stage=0),
+    "p13": dict(nee_max=None, creatinine_baseline=1.0, creatinine_peak=1.35, kdigo_stage=1),
+    "p15": dict(nee_max=None, bilirubin_total=3.0, bilirubin_total_source="fallback", inr=1.5, inr_source="window"),
+}
+for (_d, _pid), _v in COVARIATES.items():
+    _v.update({**_STAGE3_NONE, **_STAGE3.get(_pid, {})})
+COVARIATES[("primary", "p17")].update(creatinine_baseline=1.0, creatinine_peak=3.2, kdigo_stage=3)
+COVARIATES[("with_avvh", "p17")].update(creatinine_baseline=1.0, creatinine_peak=1.0, kdigo_stage=0)
 # ("primary", "p01") daily fluids: day -> (hours_in_hospital, input_ml, output_ml, net_ml)
 DAILY_FLUIDS_P01 = {-3: (0, None, None, None), -2: (0, None, None, None), -1: (10, None, 300.0, -300.0),
                     0: (24, 2050.0, 1500.0, 550.0), 1: (24, None, None, None), 2: (24, None, None, None)}
@@ -239,6 +311,14 @@ COVARIATE_COUNTS = {
     "outliers.output.output_value.out_of_range": 1,
     "outliers.vitals.weight_kg.out_of_range": 1,
     "outliers.vitals.height_cm.out_of_range": 1,
+    "outliers.vitals.map.out_of_range": 1,
+    "outliers.medication_admin_continuous.vasopressin.out_of_range": 1,
+    "outliers.medication_admin_continuous.norepinephrine.wrong_unit": 1,
+    "outliers.labs.bilirubin_total.out_of_range": 1,
+    "outliers.labs.creatinine.out_of_range": 1,
+    "primary.kdigo_stage.3": 2,
+    "primary.bilirubin_total_source.fallback": 2,
+    "primary.missing.nee_max": 3,
     "primary.patients": 12,
     "primary.weight_source.before_t0": 3,
     "primary.weight_source.first_recorded": 1,
@@ -301,7 +381,7 @@ def main():
                        ("patient", list(patients.values())), ("vitals", vitals), ("hospital_diagnosis", dx),
                        ("medication_admin_continuous", med_continuous),
                        ("medication_admin_intermittent", med_intermittent),
-                       ("input", fluid_in), ("output", fluid_out)]:
+                       ("input", fluid_in), ("output", fluid_out), ("mcs", mcs)]:
         pd.DataFrame(rows).to_parquet(data / f"clif_{name}.parquet", index=False)
     (DEV / "config.dev.json").write_text(json.dumps({
         "site": "SYNTHETIC", "data_directory": str(data), "filetype": "parquet", "timezone": "US/Central",

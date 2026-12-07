@@ -3,8 +3,9 @@
 Each view exposes only the declared columns under their logical names. Naive timestamps are read
 as site-local time (config `timezone`); the session runs in UTC so interval math is unambiguous.
 Tables listed under `outlier_ranges` have out-of-range values (and, where a unit column is given,
-values in another unit) set to NULL, as clifpy's outlier handler does; the row is kept. A table's
-ranges are either per category of one value column, or per column (`columns:`).
+values in a unit not listed for their category) set to NULL, as clifpy's outlier handler does; the
+row is kept. A table's ranges are either per category of one value column, or per column (`columns:`).
+A table marked `optional` that the site lacks is skipped; steps check `loaded` before using it.
 """
 from pathlib import Path
 
@@ -19,15 +20,19 @@ def _quote(s):
 
 
 def connect(cfg, defs, tables):
+    """Returns the connection and the tables loaded (all of `tables`, less optional ones not found)."""
     reader = READERS.get(cfg["filetype"])
     if reader is None:
         raise ValueError(f"filetype must be one of {sorted(READERS)}, got {cfg['filetype']!r}")
     con = duckdb.connect()
     con.execute("SET TimeZone = 'UTC'")
+    loaded = []
     for table in tables:
         spec = defs(f"tables.{table}")
         path = Path(cfg["data_directory"]) / f"clif_{spec['file']}.{cfg['filetype']}"
         if not path.is_file():
+            if spec.get("optional"):
+                continue
             raise FileNotFoundError(f"{table}: expected {path}")
         src = f"{reader}({_quote(path)})"
         types = dict(con.execute(f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {src})").fetchall())
@@ -50,7 +55,8 @@ def connect(cfg, defs, tables):
             _blank_column_outliers(con, defs(f"outlier_ranges.{table}"), table, raw, list(physical))
         else:
             _blank_outliers(con, defs(f"outlier_ranges.{table}"), table, raw, list(physical))
-    return con
+        loaded.append(table)
+    return con, loaded
 
 
 def _blank_column_outliers(con, rule, table, raw, columns):
@@ -65,27 +71,36 @@ def _blank_column_outliers(con, rule, table, raw, columns):
     con.execute(f"CREATE VIEW {table} AS SELECT {', '.join(select)} FROM {raw}")
 
 
-def _out_of_unit(rule):
-    if "unit_column" not in rule:
-        return "false"
-    return f"r.unit IS NOT NULL AND lower(trim(t.{rule['unit_column']})) IS DISTINCT FROM r.unit"
+def _range_rows(rule):
+    """(category, unit, low, high): one row per category, or one per unit for a category with `units:`."""
+    for category, r in rule["ranges"].items():
+        for unit, bounds in (r["units"].items() if "units" in r else [(r.get("unit"), r)]):
+            yield category, unit, float(bounds["min"]), float(bounds["max"])
+
+
+def _matched(rule, table, raw):
+    """Each row with `k` (its category has ranges) and `r` (the range for its unit; NULL if the unit
+    is not one listed)."""
+    unit = f"(r.unit IS NULL OR r.unit = lower(trim(t.{rule['unit_column']})))" if "unit_column" in rule \
+        else "r.unit IS NULL"
+    category = rule["category_column"]
+    return f"""{raw} t
+               LEFT JOIN (SELECT DISTINCT category FROM ranges_{table}) k ON k.category = t.{category}
+               LEFT JOIN ranges_{table} r ON r.category = t.{category} AND {unit}"""
 
 
 def _blank_outliers(con, rule, table, raw, columns):
-    category, value = rule["category_column"], rule["value_column"]
-    con.execute(f"CREATE TABLE ranges_{table} (category VARCHAR, low DOUBLE, high DOUBLE, unit VARCHAR)")
-    con.executemany(f"INSERT INTO ranges_{table} VALUES (?, ?, ?, ?)",
-                    [(cat, r["min"], r["max"], r.get("unit")) for cat, r in rule["ranges"].items()])
-    blank = f"""CASE WHEN r.category IS NOT NULL
-                      AND (t.{value} NOT BETWEEN r.low AND r.high OR ({_out_of_unit(rule)}))
+    value = rule["value_column"]
+    con.execute(f"CREATE TABLE ranges_{table} (category VARCHAR, unit VARCHAR, low DOUBLE, high DOUBLE)")
+    con.executemany(f"INSERT INTO ranges_{table} VALUES (?, ?, ?, ?)", list(_range_rows(rule)))
+    blank = f"""CASE WHEN k.category IS NOT NULL AND (r.category IS NULL OR t.{value} NOT BETWEEN r.low AND r.high)
                      THEN NULL ELSE t.{value} END AS {value}"""
     select = [blank if col == value else f"t.{col}" for col in columns]
-    con.execute(f"""CREATE VIEW {table} AS SELECT {', '.join(select)}
-                    FROM {raw} t LEFT JOIN ranges_{table} r ON r.category = t.{category}""")
+    con.execute(f"CREATE VIEW {table} AS SELECT {', '.join(select)} FROM {_matched(rule, table, raw)}")
 
 
 def outlier_counts(con, defs, tables):
-    """Per table and category: values blanked as out of range, and in-range values blanked for unit."""
+    """Per table and category: values blanked as out of range, and values blanked for their unit."""
     counts = {}
     for table in tables:
         if not defs.has(f"outlier_ranges.{table}"):
@@ -96,17 +111,17 @@ def outlier_counts(con, defs, tables):
                 counts[f"outliers.{table}.{col}.out_of_range"] = con.execute(
                     f"SELECT count_if({col} NOT BETWEEN ? AND ?) FROM raw_{table}", [r["min"], r["max"]]).fetchone()[0]
             continue
-        category, value = rule["category_column"], rule["value_column"]
+        value = rule["value_column"]
         found = dict((row[0], row[1:]) for row in con.execute(f"""
-            SELECT r.category,
-                   count_if(t.{value} NOT BETWEEN r.low AND r.high),
-                   count_if(t.{value} BETWEEN r.low AND r.high AND ({_out_of_unit(rule)}))
-            FROM raw_{table} t JOIN ranges_{table} r ON r.category = t.{category}
-            WHERE t.{value} IS NOT NULL
-            GROUP BY r.category""").fetchall())
-        for cat in rule["ranges"]:
-            out_of_range, wrong_unit = found.get(cat, (0, 0))
-            counts[f"outliers.{table}.{cat}.out_of_range"] = out_of_range
+            SELECT k.category,
+                   count_if(r.category IS NOT NULL AND t.{value} NOT BETWEEN r.low AND r.high),
+                   count_if(r.category IS NULL)
+            FROM {_matched(rule, table, f"raw_{table}")}
+            WHERE k.category IS NOT NULL AND t.{value} IS NOT NULL
+            GROUP BY k.category""").fetchall())
+        for category in rule["ranges"]:
+            out_of_range, wrong_unit = found.get(category, (0, 0))
+            counts[f"outliers.{table}.{category}.out_of_range"] = out_of_range
             if "unit_column" in rule:
-                counts[f"outliers.{table}.{cat}.wrong_unit"] = wrong_unit
+                counts[f"outliers.{table}.{category}.wrong_unit"] = wrong_unit
     return counts
