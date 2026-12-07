@@ -25,24 +25,34 @@ Used by `01_cohort`:
 | `renal_replacement_therapy` | `hospitalization_id`, `recorded_dttm`, `mode_category` | `mode_category` ∈ {`cvvh`, `cvvhd`, `cvvhdf`}; `avvh` in the sensitivity cohort |
 | `labs` | `hospitalization_id`, `lab_category`, `lab_value_numeric`, `reference_unit`, `lab_collect_dttm`, `lab_specimen_category` | `lab_category = phosphate`, `lab_specimen_category = plasma_blood` |
 
-Added by `02_covariates` (stages 1–3 of 4: demographics, body size, comorbidity; CRRT, medications
-and fluids; severity):
+Added by `02_covariates` (demographics, body size, comorbidity; CRRT, medications and fluids;
+severity; respiratory):
 
 | Table | Fields | Categorical values used |
 |---|---|---|
 | `patient` | `patient_id`, `sex_category`, `race_category`, `ethnicity_category` | reported as is |
-| `vitals` | `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value` | `weight_kg`, `height_cm`, `map` |
+| `vitals` | `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value` | `weight_kg`, `height_cm`, `map`, `spo2` |
 | `hospital_diagnosis` | `hospitalization_id`, `diagnosis_code`, `diagnosis_code_format`, `poa_present` | `diagnosis_code_format = ICD10CM`, `poa_present = 1` |
 | `renal_replacement_therapy` | adds `dialysate_flow_rate`, `pre_filter_replacement_fluid_rate`, `post_filter_replacement_fluid_rate` | dose = their sum ÷ weight |
 | `medication_admin_continuous` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_regular`; vasopressors `norepinephrine`, `epinephrine`, `phenylephrine`, `dopamine`, `vasopressin`, `angiotensin_ii`; `mar_action_group` ∈ {`administered`, `not_administered`} |
 | `medication_admin_intermittent` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_group`, `med_route_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_*` (9 categories), `med_group = phosphate_repletion`; routes `iv`, `enteral` |
 | `input` | `hospitalization_id`, `recorded_dttm`, `input_category`, `input_volume` | `enteral_nutrition`; all categories for fluid balance |
 | `output` | `hospitalization_id`, `recorded_dttm`, `output_category`, `output_value`, `output_unit` | all rows in `mL` for fluid balance |
-| `labs` | as in 01 | `creatinine` (`plasma_blood`), `bilirubin_total`, `inr` |
+| `labs` | as in 01 | `creatinine` (`plasma_blood`), `bilirubin_total`, `inr`, `po2_arterial` |
 | `mcs` *(optional)* | `hospitalization_id`, `recorded_dttm`, `support_category` | `support_category = ecmo`. A site without this table gets ECMO as missing |
+| `respiratory_support` | `hospitalization_id`, `recorded_dttm`, `device_name`, `device_category`, `mode_name`, `mode_category`, `tracheostomy`, `fio2_set`, `lpm_set`, `peep_set`, `tidal_volume_set`, `resp_rate_set`, `resp_rate_obs`, `pressure_support_set`, `peak_inspiratory_pressure_set` | `device_category` ∈ {`imv`, `nippv`, `nasal_cannula`, `room_air`, `trach_collar`, `t_piece`}; `mode_category` ∈ {`acvc`, `simv`, `pressure_control`, `prvc`, `aprv`, `volume_support`, `ps_or_cpap`} |
 
-Stage 4 of 02, and 03, will add `respiratory_support` and `airway`. This table grows
-as those steps are written.
+`03_outcomes` will add `airway`. This table grows as that step is written.
+
+**Respiratory waterfall.** `code/resp_waterfall.py` is a DuckDB port of clifpy 0.4.9's
+`process_resp_support_waterfall` (forward fill only), because clifpy compares against CLIF 2.1 spellings
+and can't load 3.0 tables. It adds hourly rows, infers missing devices from modes and settings, and
+carries settings forward within each device and mode block. It departs from clifpy, by study decision, in
+four ways: IMV is also inferred from `prvc`, `aprv` and `volume_support`; FiO2 restarts at `t_piece` rows
+as well as `trach_collar`; clifpy's T-piece relabel is dropped; and FiO2 charted as a percent is rescaled
+per row. Rows sharing a time are ordered explicitly, so the output is repeatable. Each row records where
+its FiO2 came from (`charted`, `room_air_default`, `carried_forward`). The test checks the port against
+clifpy itself on the synthetic patients that use only clifpy's rules.
 
 ## Cohort identification
 
@@ -70,7 +80,8 @@ as those steps are written.
 **Outliers.** The loader sets values outside the ranges in `outlier_ranges`
 (`config/definitions.yaml`) to NULL before any step sees them, and keeps the row. For labs it also
 blanks values whose `reference_unit` differs from the expected unit. Vasopressors have a range per
-dose unit, and a dose in any other unit is blanked. The ranges are clifpy 0.4.9's
+dose unit, and a dose in any other unit is blanked. FiO2 above 1 is read as a percent and divided by
+100 before its range is checked. The ranges are clifpy 0.4.9's
 (`schemas/outlier_config.yaml`) where clifpy has one, reimplemented because clifpy can't load CLIF 3.0
 tables. Medication, input and output ranges clifpy lacks were set by the study team. Each
 step's `counts.csv` reports the number of values blanked per table and category.
@@ -173,7 +184,7 @@ case. The test runs the pipeline on those fixtures and checks every result again
 | Step | Language | Description |
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
-| `02_covariates` | Python | *In progress.* Covariates at t0, one row per cohort row. Done: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR and KDIGO stage before t0. To come: respiratory |
+| `02_covariates` | Python | Covariates at t0, one row per cohort row: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR and KDIGO stage before t0; IMV at t0 and the lowest P/F and S/F before t0. Also saves the respiratory waterfall (`resp_waterfall.parquet`) for 03 |
 | `03_outcomes` | Python | *Stub.* Hypophosphatemia, phosphate repletion, respiratory and hospital outcomes |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 
@@ -190,6 +201,7 @@ clif-epi-hypophosphatemia/
 ├── code/
 │   ├── utils.py / utils.R
 │   ├── clif_load.py               DuckDB views over CLIF tables
+│   ├── resp_waterfall.py          respiratory-support waterfall (clifpy port, CLIF 3.0 values)
 │   ├── 01_cohort.py
 │   ├── 02_covariates.py
 │   ├── 03_outcomes.py

@@ -24,7 +24,11 @@
   use `crrt_therapy`. Net ultrafiltration moved to `output`.
 - `labs.creatinine` covers several specimens: filter `lab_specimen_category = plasma_blood`.
 - clifpy (all versions) can't load the 3.0 RRT, airway or mcs tables. Its waterfall hardcodes 2.1
-  spellings. Don't use clifpy for 3.0 tables; the respiratory waterfall is being ported (D16).
+  spellings. Don't use clifpy for 3.0 tables; the waterfall is ported in `code/resp_waterfall.py`
+  (D16, D39–D42). Under pandas ≥ 2, clifpy's own waterfall blanks every setting in a mode block that
+  contains a trach-collar row, so don't use it as ground truth there.
+- DuckDB 1.5.3 raised an internal error (`unordered_map::at`) on a parameterized CTE chain with
+  `count(*) OVER`. If it recurs, split window steps and parameterized filters into separate tables.
 
 ## Data safety and execution
 - Never read real data or anything under `output/intermediate_phi/`, and never run code in this

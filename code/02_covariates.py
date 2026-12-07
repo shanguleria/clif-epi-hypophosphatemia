@@ -31,15 +31,26 @@ Stage 3: severity. "Window" = the 24 h before t0.
     creatinine_before_t0 plasma creatinine from admission to t0
 17. kdigo                lowest and highest creatinine before t0 and the KDIGO stage they give
 
-18. covariates           1, 2, 4, 6–10, 12 and 13–17 joined on (cohort_definition, patient_id)
+Stage 4: respiratory, over the same window.
+    resp_waterfall       the respiratory-support waterfall (code/resp_waterfall.py; saved as its own file)
+    resp_last_before_t0  the last waterfall row at or before t0
+18. imv_at_t0            IMV in effect at t0; false with no respiratory support charted before t0
+    oxygenation_measured PaO2 and SpO2 in the window
+    oxygenation_pairs    each paired with the FiO2 of the latest waterfall row in the lookback; S/F only at
+                         SpO2 up to the cut-off
+19. oxygenation          lowest P/F and S/F, with where each one's FiO2 came from
+
+20. covariates           1, 2, 4, 6–10, 12–19 joined on (cohort_definition, patient_id)
 """
 from datetime import timedelta
 
+from resp_waterfall import build_waterfall
 from utils import Step
 
 step = Step(__file__, tables=["hospitalization", "patient", "vitals", "hospital_diagnosis",
                               "renal_replacement_therapy", "medication_admin_continuous",
-                              "medication_admin_intermittent", "input", "output", "labs", "mcs"],
+                              "medication_admin_intermittent", "input", "output", "labs", "mcs",
+                              "respiratory_support"],
             upstream={"cohort": "01_cohort"})
 covariates = step.defs("covariates")
 body = covariates["body_size"]
@@ -527,6 +538,70 @@ step.table("kdigo", """
      ratio_1=kdigo["stage_1_ratio"], ratio_2=kdigo["stage_2_ratio"], ratio_3=kdigo["stage_3_ratio"],
      absolute_3=kdigo["stage_3_creatinine_mg_dl"])
 
+# Stage 4: respiratory, over the same window before t0.
+oxygenation = covariates["oxygenation"]
+build_waterfall(step)
+
+step.table("resp_last_before_t0", """
+    SELECT c.cohort_definition, c.patient_id, w.device_category
+    FROM cohort c
+    JOIN resp_waterfall w ON w.hospitalization_id = c.hospitalization_id AND w.recorded_dttm <= c.t0
+    QUALIFY row_number() OVER (PARTITION BY c.cohort_definition, c.patient_id ORDER BY w.seq DESC) = 1
+""")
+# No respiratory_support row before t0 counts as not on IMV.
+step.table("imv_at_t0", """
+    SELECT c.cohort_definition, c.patient_id, coalesce(l.device_category = $imv, false) AS imv_at_t0
+    FROM cohort c
+    LEFT JOIN resp_last_before_t0 l USING (cohort_definition, patient_id)
+""", imv=step.defs("respiratory.imv_device_category"))
+
+step.table("oxygenation_measured", """
+    SELECT c.cohort_definition, c.patient_id, c.hospitalization_id, 'pf' AS ratio,
+           l.lab_collect_dttm AS measured_dttm, l.lab_value_numeric AS value
+    FROM cohort c
+    JOIN labs l ON l.hospitalization_id = c.hospitalization_id
+               AND l.lab_category = $pao2
+               AND l.lab_collect_dttm BETWEEN c.t0 - $window::INTERVAL AND c.t0
+    WHERE l.lab_value_numeric IS NOT NULL
+    UNION ALL
+    SELECT c.cohort_definition, c.patient_id, c.hospitalization_id, 'sf', v.recorded_dttm, v.vital_value
+    FROM cohort c
+    JOIN vitals v ON v.hospitalization_id = c.hospitalization_id
+                 AND v.vital_category = $spo2
+                 AND v.recorded_dttm BETWEEN c.t0 - $window::INTERVAL AND c.t0
+    WHERE v.vital_value IS NOT NULL
+""", pao2=oxygenation["pao2_lab_category"], spo2=oxygenation["spo2_vital_category"], window=window)
+
+# Each value pairs only with the FiO2 in effect at its own time: the latest waterfall row in the lookback.
+step.table("oxygenation_pairs", """
+    SELECT m.*, w.fio2_set AS fio2, w.fio2_source
+    FROM (SELECT *, row_number() OVER () AS measurement
+          FROM oxygenation_measured
+          WHERE ratio = 'pf' OR value <= $sf_max) m
+    LEFT JOIN resp_waterfall w ON w.hospitalization_id = m.hospitalization_id
+                              AND w.recorded_dttm BETWEEN m.measured_dttm - $lookback::INTERVAL AND m.measured_dttm
+    QUALIFY row_number() OVER (PARTITION BY m.measurement ORDER BY w.seq DESC NULLS LAST) = 1
+""", sf_max=oxygenation["sf_max_spo2"], lookback=timedelta(hours=oxygenation["fio2_lookback_hours"]))
+
+# Ties on the lowest ratio break on the earlier measurement.
+step.table("oxygenation", """
+    WITH worst AS (
+        SELECT cohort_definition, patient_id, ratio, value / fio2 AS ratio_value, fio2_source
+        FROM oxygenation_pairs
+        WHERE fio2 IS NOT NULL
+        QUALIFY row_number() OVER (PARTITION BY cohort_definition, patient_id, ratio
+                                   ORDER BY value / fio2, measured_dttm, fio2_source) = 1
+    )
+    SELECT c.cohort_definition, c.patient_id,
+           max(w.ratio_value) FILTER (WHERE w.ratio = 'pf') AS pf_min,
+           max(w.fio2_source) FILTER (WHERE w.ratio = 'pf') AS pf_fio2_source,
+           max(w.ratio_value) FILTER (WHERE w.ratio = 'sf') AS sf_min,
+           max(w.fio2_source) FILTER (WHERE w.ratio = 'sf') AS sf_fio2_source
+    FROM cohort c
+    LEFT JOIN worst w USING (cohort_definition, patient_id)
+    GROUP BY c.cohort_definition, c.patient_id
+""")
+
 step.table("covariates", """
     SELECT *
     FROM demographics
@@ -543,9 +618,12 @@ step.table("covariates", """
     JOIN ecmo USING (cohort_definition, patient_id)
     JOIN severity_labs USING (cohort_definition, patient_id)
     JOIN kdigo USING (cohort_definition, patient_id)
+    JOIN imv_at_t0 USING (cohort_definition, patient_id)
+    JOIN oxygenation USING (cohort_definition, patient_id)
     ORDER BY cohort_definition, patient_id
 """)
 step.save("daily_fluids")
+step.save("resp_waterfall")
 
 counts = {}
 definitions = [row[0] for row in step.con.execute("SELECT DISTINCT cohort_definition FROM cohort ORDER BY 1").fetchall()]
@@ -561,6 +639,18 @@ for name in definitions:
     for stage in range(4):
         counts[f"{name}.kdigo_stage.{stage}"] = step.count(f"covariates {where} AND kdigo_stage = $stage",
                                                           name=name, stage=stage)
+    counts[f"{name}.no_resp_support_before_t0"] = step.count(
+        f"cohort {where} AND patient_id NOT IN (SELECT patient_id FROM resp_last_before_t0 {where})", name=name)
+    counts[f"{name}.sf_spo2_above_cutoff"] = step.count(
+        f"oxygenation_measured {where} AND ratio = 'sf' AND value > $sf_max", name=name,
+        sf_max=oxygenation["sf_max_spo2"])
+    for ratio in ("pf", "sf"):
+        for source in ("charted", "room_air_default", "carried_forward"):
+            counts[f"{name}.{ratio}_pairs.{source}"] = step.count(
+                f"oxygenation_pairs {where} AND ratio = $ratio AND fio2_source = $source",
+                name=name, ratio=ratio, source=source)
+        counts[f"{name}.{ratio}_pairs.no_fio2"] = step.count(
+            f"oxygenation_pairs {where} AND ratio = $ratio AND fio2 IS NULL", name=name, ratio=ratio)
     for column in step.columns("covariates"):
         if column not in ("cohort_definition", "patient_id"):
             counts[f"{name}.missing.{column}"] = step.count(f"covariates {where} AND {column} IS NULL", name=name)

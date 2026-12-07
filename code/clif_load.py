@@ -4,7 +4,8 @@ Each view exposes only the declared columns under their logical names. Naive tim
 as site-local time (config `timezone`); the session runs in UTC so interval math is unambiguous.
 Tables listed under `outlier_ranges` have out-of-range values (and, where a unit column is given,
 values in a unit not listed for their category) set to NULL, as clifpy's outlier handler does; the
-row is kept. A table's ranges are either per category of one value column, or per column (`columns:`).
+row is kept. A table's ranges are either per category of one value column, or per column (`columns:`);
+a column with `percent_above` is rescaled from percent first.
 A table marked `optional` that the site lacks is skipped; steps check `loaded` before using it.
 """
 from pathlib import Path
@@ -59,13 +60,21 @@ def connect(cfg, defs, tables):
     return con, loaded
 
 
+def _rescaled(col, spec):
+    """The column with values above `percent_above` (e.g. FiO2 charted as 40) divided by 100."""
+    if "percent_above" not in spec:
+        return col
+    return f"CASE WHEN {col} > {float(spec['percent_above'])} THEN {col} / 100 ELSE {col} END"
+
+
 def _blank_column_outliers(con, rule, table, raw, columns):
     """Ranges that apply to a whole column, e.g. a flow rate, whatever the row's category."""
     select = []
     for col in columns:
         if col in rule["columns"]:
-            low, high = float(rule["columns"][col]["min"]), float(rule["columns"][col]["max"])
-            select.append(f"CASE WHEN {col} NOT BETWEEN {low} AND {high} THEN NULL ELSE {col} END AS {col}")
+            spec = rule["columns"][col]
+            value, low, high = _rescaled(col, spec), float(spec["min"]), float(spec["max"])
+            select.append(f"CASE WHEN {value} NOT BETWEEN {low} AND {high} THEN NULL ELSE {value} END AS {col}")
         else:
             select.append(col)
     con.execute(f"CREATE VIEW {table} AS SELECT {', '.join(select)} FROM {raw}")
@@ -107,9 +116,15 @@ def outlier_counts(con, defs, tables):
             continue
         rule = defs(f"outlier_ranges.{table}")
         if "columns" in rule:
+            # count(*) FILTER always returns a number; count_if returned NULL for a column with no values.
             for col, r in rule["columns"].items():
                 counts[f"outliers.{table}.{col}.out_of_range"] = con.execute(
-                    f"SELECT count_if({col} NOT BETWEEN ? AND ?) FROM raw_{table}", [r["min"], r["max"]]).fetchone()[0]
+                    f"SELECT count(*) FILTER (WHERE {_rescaled(col, r)} NOT BETWEEN ? AND ?) FROM raw_{table}",
+                    [r["min"], r["max"]]).fetchone()[0]
+                if "percent_above" in r:
+                    counts[f"outliers.{table}.{col}.rescaled"] = con.execute(
+                        f"SELECT count(*) FILTER (WHERE {col} > ?) FROM raw_{table}",
+                        [r["percent_above"]]).fetchone()[0]
             continue
         value = rule["value_column"]
         found = dict((row[0], row[1:]) for row in con.execute(f"""

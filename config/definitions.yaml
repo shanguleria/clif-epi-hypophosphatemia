@@ -1,6 +1,6 @@
 # Shared study definitions: identical at every site. Site-specific settings live in config.json.
 # Every key here must be read by some step; tests/test_all.py fails on one that is not.
-definition_version: "0.6.0"
+definition_version: "0.7.0"
 clif_version: "3.0.0"
 # CLIF 3.0 is unreleased; table and vocabulary names are pinned to this commit of the 3.0 branch.
 clif_spec_ref: "Common-Longitudinal-ICU-data-Format/CLIF@3ee2e0292d55017506d247deacc4edf5a1d0054d"
@@ -51,6 +51,12 @@ tables:
     file: mcs
     columns: [hospitalization_id, recorded_dttm, support_category]
     optional: true
+  # 3.0's own `device_id` column (the physical ventilator) is not read.
+  respiratory_support:
+    file: respiratory_support
+    columns: [hospitalization_id, recorded_dttm, device_name, device_category, mode_name, mode_category,
+              tracheostomy, fio2_set, lpm_set, peep_set, tidal_volume_set, resp_rate_set, resp_rate_obs,
+              pressure_support_set, peak_inspiratory_pressure_set]
 
 # The loader sets values outside [min, max] to NULL, and where `unit` is given also values in
 # another unit (compared lower-case); a category with `units:` has a range per unit, and values in any
@@ -58,8 +64,18 @@ tables:
 # column (`columns:`). Labs, vitals and CRRT rates are clifpy 0.4.9's
 # schemas/outlier_config.yaml; medication, input and output ranges are the researcher's (clifpy has
 # none), except vasopressors (clifpy) and angiotensin II (the researcher). Add a range with each new
-# category.
+# category. A column with `percent_above` has values above it divided by 100 before the range check.
 outlier_ranges:
+  respiratory_support:
+    columns:
+      fio2_set: {min: 0.21, max: 1.0, percent_above: 1}
+      lpm_set: {min: 0, max: 60}
+      peep_set: {min: 0, max: 30}
+      tidal_volume_set: {min: 100, max: 3000}
+      resp_rate_set: {min: 0, max: 200}
+      resp_rate_obs: {min: 0, max: 200}
+      pressure_support_set: {min: -50, max: 50}
+      peak_inspiratory_pressure_set: {min: -50, max: 100}
   renal_replacement_therapy:
     columns:
       dialysate_flow_rate: {min: 0, max: 10000}
@@ -110,6 +126,7 @@ outlier_ranges:
       creatinine: {min: 0.0, max: 20.0, unit: mg/dl}
       bilirubin_total: {min: 0.0, max: 80.0, unit: mg/dl}
       inr: {min: 0.0, max: 15.0}
+      po2_arterial: {min: 0.0, max: 700.0, unit: mmhg}
   vitals:
     category_column: vital_category
     value_column: vital_value
@@ -117,6 +134,7 @@ outlier_ranges:
       weight_kg: {min: 30, max: 1100}
       height_cm: {min: 76, max: 255}
       map: {min: 0, max: 250}
+      spo2: {min: 50, max: 100}
 
 cohort:
   min_age_years: 18
@@ -264,3 +282,35 @@ covariates:
       stage_2_ratio: 2.0
       stage_3_ratio: 3.0
       stage_3_creatinine_mg_dl: 4.0
+  # Stage 4: respiratory. P/F and S/F over severity.window_before_t0_hours; the worst (lowest) of each.
+  oxygenation:
+    pao2_lab_category: po2_arterial
+    spo2_vital_category: spo2
+    # A PaO2 or SpO2 at time t pairs with the FiO2 of the latest waterfall row in [t - this, t].
+    fio2_lookback_hours: 4
+    # S/F only where SpO2 (%) is at most this; above it the ratio no longer tracks oxygenation.
+    sf_max_spo2: 97
+
+# Respiratory-support waterfall (code/resp_waterfall.py): clifpy 0.4.9's rules with CLIF 3.0 values.
+respiratory:
+  imv_device_category: imv
+  nippv_device_category: nippv
+  # Device name given to an inferred row when the site has no named IMV or NIPPV row (clifpy's).
+  default_imv_device_name: ventilator
+  default_nippv_device_name: bipap
+  # A row with one of these modes and no device or device name is IMV. clifpy has the first three.
+  imv_inference_modes: [acvc, simv, pressure_control, prvc, aprv, volume_support]
+  # An unlabeled row beside an IMV (NIPPV) row is IMV (NIPPV) when its settings are all above this.
+  inference_setting_above: 1
+  # A row with this device and PEEP above 0 loses its device.
+  peep_guard_device_category: nasal_cannula
+  room_air_device_category: room_air
+  room_air_fio2: 0.21
+  # Tidal volume is blanked in this mode when pressure support is set, and on trach device names.
+  tidal_volume_cleanup_mode_category: ps_or_cpap
+  trach_device_name_contains: trach
+  # Settings carry forward within a mode_name block, restarting at every row on one of these devices.
+  # clifpy has trach_collar only.
+  fill_break_device_categories: [trach_collar, t_piece]
+  fill_columns: [fio2_set, lpm_set, peep_set, tidal_volume_set, pressure_support_set, resp_rate_set,
+                 resp_rate_obs, peak_inspiratory_pressure_set]

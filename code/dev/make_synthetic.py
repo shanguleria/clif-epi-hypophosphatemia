@@ -84,6 +84,22 @@ def add_mcs(hid, at, support):
                     setting_value=4.0))
 
 
+RESP_SETTINGS = ["fio2_set", "lpm_set", "peep_set", "tidal_volume_set", "resp_rate_set", "resp_rate_obs",
+                 "pressure_support_set", "peak_inspiratory_pressure_set"]
+resp = []
+
+
+def add_resp(hid, at, device=None, name=None, mode=None, mode_name=None, tracheostomy=None, **settings):
+    resp.append(dict(hospitalization_id=hid, recorded_dttm=t(at), device_name=name, device_id="vent-001",
+                     device_category=device, mode_name=mode_name, mode_category=mode, tracheostomy=tracheostomy,
+                     **{s: settings.get(s) for s in RESP_SETTINGS}))
+
+
+def s(h):
+    """The hourly waterfall scaffold row in hour h (HH:59:59)."""
+    return h + 3599 / 3600
+
+
 # p01 typical, long admission: included, baseline present, follow-up cut at t0 + 28 d
 add_hosp("p01", "h01", 60, disch=1000); add_phos("h01", 5, 3.5)
 add_rrt("h01", 10, 33, "cvvhdf", 1000.0, 500.0, 500.0); add_rrt("h01", 34, 60, "cvvhdf", 1500.0, 750.0, 750.0)
@@ -235,6 +251,56 @@ add_lab("h13", 10, "creatinine", 1.0); add_lab("h13", 50, "creatinine", 1.35)
 add_lab("h17", 5, "creatinine", 1.0); add_lab("h17", 30, "creatinine", 3.2)
 add_lab("h12", 60, "creatinine", 25.0)
 
+# 02 stage 4: the waterfall, IMV at t0, P/F and S/F (window = 24 h before t0; FiO2 from the latest
+# waterfall row in the 4 h before each value). h07a, h09 and h11 use only clifpy's rules, so the test also
+# checks them against clifpy itself; h10 is clifpy's trach-collar rule (see WATERFALL_CLIFPY_SAME); h12 and
+# h13 test the departures.
+# p07 (t0 10): IMV at 2; a mode-only row at 4.5 -> IMV ("vent a", the only named IMV device); an unlabeled
+#     row at 6.25 with PEEP, rate and VT beside IMV -> IMV; nasal cannula at 12. IMV at t0.
+#     PaO2 80 at 8 and 70 at 9.5, FiO2 0.4 carried from 4.5: P/F 200, 175. SpO2 95 at 9: S/F 237.5; 99 at 8.5
+#     is above the S/F cut-off
+add_resp("h07a", 2, "imv", "vent a", "acvc", "ac/vc", fio2_set=0.5, peep_set=8, resp_rate_set=16,
+         tidal_volume_set=450)
+add_resp("h07a", 4.5, mode="acvc", fio2_set=0.4)
+add_resp("h07a", 6.25, peep_set=8, resp_rate_set=16, tidal_volume_set=450)
+add_resp("h07a", 12, "nasal_cannula", "nc", lpm_set=2)
+add_lab("h07a", 8, "po2_arterial", 80.0, unit="mmhg"); add_lab("h07a", 9.5, "po2_arterial", 70.0, unit="mmhg")
+add_vital("h07a", 9, "spo2", 95.0); add_vital("h07a", 8.5, "spo2", 99.0)
+# p09 (t0 10): NIPPV in ps_or_cpap at 3 (VT blanked: PS is set); an unlabeled row at 4 with PIP and PS
+#     beside NIPPV -> NIPPV "bipap"; at 5 a NIPPV row and an unlabeled row share the time (NIPPV dropped);
+#     nasal cannula with PEEP at 6 loses its device (so NIPPV carries on, in a new device-name block, FiO2
+#     restarts); at 7 nasal cannula and an unlabeled row share the time (unlabeled dropped). Not IMV at t0.
+#     SpO2 91 at 4.5 (FiO2 0.6 carried): S/F 151.7; 93 at 5.5 (0.5 charted): 186; 92 at 6.5: no FiO2
+add_resp("h09", 3, "nippv", "bipap", "ps_or_cpap", "cpap", fio2_set=0.6, peak_inspiratory_pressure_set=15,
+         pressure_support_set=10, tidal_volume_set=500)
+add_resp("h09", 4, peak_inspiratory_pressure_set=14, pressure_support_set=9)
+add_resp("h09", 5, "nippv", "bipap", fio2_set=0.55); add_resp("h09", 5, fio2_set=0.5)
+add_resp("h09", 6, "nasal_cannula", "nc", lpm_set=4, peep_set=5)
+add_resp("h09", 7, "nasal_cannula", "nc", lpm_set=3); add_resp("h09", 7, fio2_set=0.3)
+add_vital("h09", 4.5, "spo2", 91.0); add_vital("h09", 5.5, "spo2", 93.0); add_vital("h09", 6.5, "spo2", 92.0)
+# p10 (t0 105): IMV with a trach and no device name at 85, trach collar at 90 and 92. The mode carries into
+#     the trach-collar rows, but FiO2 restarts at every trach-collar row, scaffold rows included.
+#     SpO2 96 at 91: no FiO2; 90 at 92.5 (0.35 charted): S/F 257.1. Not IMV at t0
+add_resp("h10", 85, "imv", None, "acvc", "ac/vc", tracheostomy=1, fio2_set=0.5, peep_set=5)
+add_resp("h10", 90, "trach_collar"); add_resp("h10", 92, "trach_collar", fio2_set=0.35)
+add_vital("h10", 91, "spo2", 96.0); add_vital("h10", 92.5, "spo2", 90.0)
+# p11 (t0 10): room air at 3 and 8 with no FiO2: 0.21 on every row. SpO2 96 at 5: S/F 457.1 (room-air
+#     default). PaO2 85 at 2, before any respiratory row: no FiO2
+add_resp("h11", 3, "room_air", "ra"); add_resp("h11", 8, "room_air", "ra")
+add_lab("h11", 2, "po2_arterial", 85.0, unit="mmhg"); add_vital("h11", 5, "spo2", 96.0)
+# p12 (t0 70), departures: prvc with no device -> IMV; FiO2 charted as 40 -> 0.40. IMV at t0.
+#     PaO2 90 at 55 (0.45 carried): P/F 200; 100 at 65.5 (0.4 charted): 250
+add_resp("h12", 50, mode="prvc", mode_name="prvc", fio2_set=0.45, peep_set=5)
+add_resp("h12", 65, mode="prvc", mode_name="prvc", fio2_set=40.0)
+add_lab("h12", 55, "po2_arterial", 90.0, unit="mmhg"); add_lab("h12", 65.5, "po2_arterial", 100.0, unit="mmhg")
+# p13 (t0 70), departure: IMV with no device name at 50, T-piece at 56. FiO2 restarts at the T-piece.
+#     PaO2 90 at 52 (0.6 carried): P/F 150. SpO2 94 at 56.5: no FiO2 (clifpy would carry 0.6). Not IMV at t0
+add_resp("h13", 50, "imv", None, "acvc", "ac/vc", fio2_set=0.6, peep_set=5)
+add_resp("h13", 56, "t_piece")
+add_lab("h13", 52, "po2_arterial", 90.0, unit="mmhg"); add_vital("h13", 56.5, "spo2", 94.0)
+# p03: PaO2 with no respiratory support charted at all: no FiO2
+add_lab("h03", 8, "po2_arterial", 90.0, unit="mmhg")
+
 # Site CRRT fluids (config.dev.json): fluid A until 2025-01-02, fluid B (phosphate) from then, by t0's
 # local date. t0 at hour 10 is 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
 CRRT_FLUIDS = [
@@ -301,6 +367,52 @@ for (_d, _pid), _v in COVARIATES.items():
     _v.update({**_STAGE3_NONE, **_STAGE3.get(_pid, {})})
 COVARIATES[("primary", "p17")].update(creatinine_baseline=1.0, creatinine_peak=3.2, kdigo_stage=3)
 COVARIATES[("with_avvh", "p17")].update(creatinine_baseline=1.0, creatinine_peak=1.0, kdigo_stage=0)
+_STAGE4_NONE = dict(imv_at_t0=False, pf_min=None, pf_fio2_source=None, sf_min=None, sf_fio2_source=None)
+_STAGE4 = {
+    "p07": dict(imv_at_t0=True, pf_min=70 / 0.4, pf_fio2_source="carried_forward", sf_min=95 / 0.4,
+                sf_fio2_source="carried_forward"),
+    "p09": dict(sf_min=91 / 0.6, sf_fio2_source="carried_forward"),
+    "p10": dict(sf_min=90 / 0.35, sf_fio2_source="charted"),
+    "p11": dict(sf_min=96 / 0.21, sf_fio2_source="room_air_default"),
+    "p12": dict(imv_at_t0=True, pf_min=90 / 0.45, pf_fio2_source="carried_forward"),
+    "p13": dict(pf_min=90 / 0.6, pf_fio2_source="carried_forward"),
+}
+for _d in ("primary", "with_avvh"):
+    for _pid in ("p07", "p09", "p10", "p12"):
+        COVARIATES.setdefault((_d, _pid), {})
+for (_d, _pid), _v in COVARIATES.items():
+    _v.update({**_STAGE4_NONE, **_STAGE4.get(_pid, {})})
+
+# (hospitalization_id, hour) -> expected resp_waterfall values. s(h) is the scaffold row in hour h.
+WATERFALL = {
+    ("h07a", 4.5): dict(device_category="imv", device_name="vent a", mode_name="ac/vc", fio2_set=0.4,
+                        fio2_source="charted"),
+    ("h07a", 6.25): dict(device_category="imv", device_name="vent a", fio2_set=0.4, fio2_source="carried_forward",
+                         fio2_observed_hour=4.5),
+    ("h07a", s(11)): dict(device_category="imv", mode_category="acvc", fio2_set=0.4),
+    ("h09", 3): dict(device_category="nippv", tidal_volume_set=None),
+    ("h09", 4): dict(device_category="nippv", device_name="bipap", mode_category="ps_or_cpap", fio2_set=0.6,
+                     fio2_source="carried_forward"),
+    ("h09", 5): dict(device_category="nippv", fio2_set=0.5, fio2_source="charted"),
+    ("h09", 6): dict(device_category="nippv", device_name="nc", mode_category=None, fio2_set=None, peep_set=5.0),
+    ("h09", 7): dict(device_category="nasal_cannula", fio2_set=None, lpm_set=3.0, peep_set=5.0),
+    ("h10", s(89)): dict(device_category="imv", fio2_set=0.5, fio2_source="carried_forward", tracheostomy=1),
+    ("h10", s(90)): dict(device_category="trach_collar", mode_category="acvc", fio2_set=None, fio2_source=None,
+                         tracheostomy=1),
+    ("h10", 92): dict(device_category="trach_collar", fio2_set=0.35, fio2_source="charted"),
+    ("h10", s(92)): dict(device_category="trach_collar", fio2_set=None),
+    ("h11", s(4)): dict(device_category="room_air", fio2_set=0.21, fio2_source="room_air_default"),
+    ("h12", 50): dict(device_category="imv", device_name="vent a", mode_category="prvc"),
+    ("h12", 65): dict(device_category="imv", fio2_set=0.4, fio2_source="charted"),
+    ("h13", s(55)): dict(device_category="imv", fio2_set=0.6, fio2_source="carried_forward"),
+    ("h13", 56): dict(device_category="t_piece", mode_category="acvc", fio2_set=None, fio2_source=None),
+}
+# Rows the waterfall must hold exactly one of (the other row at that time was dropped).
+WATERFALL_ONE_ROW = [("h09", 5), ("h09", 7)]
+# Hospitalizations using only clifpy's rules: the port must match clifpy 0.4.9 on every row. Not h10: with
+# pandas >= 2, clifpy's trach-collar fill (groupby(breaker).apply) adds the group key to the index, the result
+# no longer aligns, and every setting in the block is blanked, charted values included.
+WATERFALL_CLIFPY_SAME = ["h07a", "h09", "h11"]
 # ("primary", "p01") daily fluids: day -> (hours_in_hospital, input_ml, output_ml, net_ml)
 DAILY_FLUIDS_P01 = {-3: (0, None, None, None), -2: (0, None, None, None), -1: (10, None, 300.0, -300.0),
                     0: (24, 2050.0, 1500.0, 550.0), 1: (24, None, None, None), 2: (24, None, None, None)}
@@ -316,6 +428,15 @@ COVARIATE_COUNTS = {
     "outliers.medication_admin_continuous.norepinephrine.wrong_unit": 1,
     "outliers.labs.bilirubin_total.out_of_range": 1,
     "outliers.labs.creatinine.out_of_range": 1,
+    "outliers.respiratory_support.fio2_set.rescaled": 1,
+    "outliers.respiratory_support.fio2_set.out_of_range": 0,
+    **{f"{d}.{k}": n for d in ("primary", "with_avvh") for k, n in {
+        "sf_spo2_above_cutoff": 1,
+        "pf_pairs.charted": 1, "pf_pairs.carried_forward": 4, "pf_pairs.room_air_default": 0, "pf_pairs.no_fio2": 2,
+        "sf_pairs.charted": 2, "sf_pairs.carried_forward": 2, "sf_pairs.room_air_default": 1, "sf_pairs.no_fio2": 3,
+    }.items()},
+    "primary.no_resp_support_before_t0": 6,
+    "with_avvh.no_resp_support_before_t0": 7,
     "primary.kdigo_stage.3": 2,
     "primary.bilirubin_total_source.fallback": 2,
     "primary.missing.nee_max": 3,
@@ -383,6 +504,8 @@ def main():
                        ("medication_admin_intermittent", med_intermittent),
                        ("input", fluid_in), ("output", fluid_out), ("mcs", mcs)]:
         pd.DataFrame(rows).to_parquet(data / f"clif_{name}.parquet", index=False)
+    pd.DataFrame(resp).astype({**{c: "float64" for c in RESP_SETTINGS}, "tracheostomy": "Int64"}).to_parquet(
+        data / "clif_respiratory_support.parquet", index=False)
     (DEV / "config.dev.json").write_text(json.dumps({
         "site": "SYNTHETIC", "data_directory": str(data), "filetype": "parquet", "timezone": "US/Central",
         "clif_version": "3.0.0", "small_cell_threshold": 11, "redact_site_names": [], "output_root": "output",

@@ -12,6 +12,8 @@ import sys
 from pathlib import Path
 
 import duckdb
+import pandas as pd
+from clifpy.utils.waterfall import process_resp_support_waterfall
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "code" / "dev")]
@@ -78,6 +80,74 @@ for label, n in syn.COVARIATE_COUNTS.items():
     want = f"<{thr}" if 0 < n < thr else str(n)
     note = f" (true {n}, suppressed)" if want != str(n) else ""
     check(f"count {label} = {want}{note}", counts.get(label) == want, counts.get(label))
+
+# The respiratory waterfall: each planted rule, then the rows that use only clifpy's rules against clifpy.
+WATERFALL_COLUMNS = ["device_category", "device_name", "mode_category", "mode_name", "tracheostomy",
+                     *syn.RESP_SETTINGS]
+wf = con.execute(f"""
+    SELECT *, round(epoch(recorded_dttm))::BIGINT AS at, round(epoch(fio2_observed_dttm))::BIGINT AS observed_at
+    FROM read_parquet('{OUT / 'intermediate_phi/02_covariates/resp_waterfall.parquet'}')""").df()
+
+
+def at(hour):
+    return round(syn.t(hour).timestamp())
+
+
+def label(hour):
+    whole = int(hour)
+    seconds = round((hour - whole) * 3600)
+    return f"hour {whole}" + (f" +{seconds // 60:02d}:{seconds % 60:02d}" if seconds else "")
+
+
+def blank(v):
+    return v is None or (not isinstance(v, str) and pd.isna(v))
+
+
+def same_value(a, b):
+    if blank(a) or blank(b):
+        return blank(a) and blank(b)
+    if isinstance(a, str) or isinstance(b, str):
+        return a == b
+    return math.isclose(float(a), float(b), rel_tol=1e-9)
+
+
+for (hid, hour), expected in syn.WATERFALL.items():
+    rows = wf[(wf.hospitalization_id == hid) & (wf["at"] == at(hour))]
+    if len(rows) != 1:
+        check(f"waterfall {hid} {label(hour)}", False, f"{len(rows)} rows")
+        continue
+    row = rows.iloc[0]
+    want = {("observed_at" if k == "fio2_observed_hour" else k): (at(v) if k == "fio2_observed_hour" else v)
+            for k, v in expected.items()}
+    bad = {k: (row[k], v) for k, v in want.items() if not same_value(row[k], v)}
+    check(f"waterfall {hid} {label(hour)}", not bad, bad)
+for hid, hour in syn.WATERFALL_ONE_ROW:
+    n = int(((wf.hospitalization_id == hid) & (wf["at"] == at(hour)) & ~wf.is_scaffold).sum())
+    check(f"waterfall {hid} {label(hour)}: one row kept", n == 1, n)
+
+# clifpy matches 2.1 spellings, so it gets a copy of the same rows with 3.0 values respelled.
+TO_21 = {"imv": "IMV", "nippv": "NIPPV", "nasal_cannula": "Nasal Cannula", "room_air": "Room Air",
+         "trach_collar": "Trach Collar", "acvc": "Assist Control-Volume Control",
+         "ps_or_cpap": "Pressure Support/CPAP"}
+raw = pd.read_parquet(ROOT / "dev_data/clif/clif_respiratory_support.parquet")
+raw = raw[raw.hospitalization_id.isin(syn.WATERFALL_CLIFPY_SAME)].drop(columns="device_id")
+unmapped = {v for c in ("device_category", "mode_category") for v in raw[c].dropna() if v not in TO_21}
+check("clifpy copy: every 3.0 value respelled", not unmapped, unmapped)
+for c in ("device_category", "mode_category"):
+    raw[c] = raw[c].map(lambda v: TO_21.get(v, v))
+clif = process_resp_support_waterfall(raw, verbose=False)
+clif["at"] = clif.recorded_dttm.map(lambda x: round(x.timestamp()))
+ours = wf[wf.hospitalization_id.isin(syn.WATERFALL_CLIFPY_SAME)].copy()
+for c in ("device_category", "mode_category"):
+    ours[c] = ours[c].map(lambda v: v if blank(v) else TO_21.get(v, v).lower())
+key = ["hospitalization_id", "at", "is_scaffold"]
+theirs = {tuple(r[k] for k in key): r for _, r in clif.iterrows()}
+mine = {tuple(r[k] for k in key): r for _, r in ours.iterrows()}
+check("clifpy: same rows", sorted(theirs) == sorted(mine),
+      (len(theirs), len(mine), sorted(set(theirs) ^ set(mine))[:5]))
+diffs = [(k, c, mine[k][c], theirs[k][c]) for k in sorted(set(theirs) & set(mine)) for c in WATERFALL_COLUMNS
+         if not same_value(mine[k][c], theirs[k][c])]
+check("clifpy: same values on every row", not diffs, diffs[:5])
 
 # A site without the optional mcs table: 02 still runs, and ECMO is missing for everyone.
 no_mcs = ROOT / "dev_data" / "no_mcs"
