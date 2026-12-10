@@ -14,14 +14,27 @@ Stage 1: phosphate.
 6. repletion_per_rrt_day  phosphate given t0 to CRRT end, per started block of CRRT days
    phosphate_timeline     every draw in 1, hours from t0 (saved as its own file)
 
-7. analytic               cohort, covariates and 2, 4-6 joined on (cohort_definition, patient_id)
+Stage 2: respiratory, from the respiratory waterfall built in 02. "IMV" = device_category imv.
+   imv_state, imv_state_lag   each waterfall row on IMV or not, and whether the row before it was
+7. imv_episode            each run of IMV rows: start, and end at the first row off IMV (empty if IMV to the end
+                          of the respiratory data, which then counts as IMV until discharge)
+8. extubation             episode ends followed by no IMV for the extubation hours; a death inside them is not one
+9. trach                  first trach evidence (airway table, else respiratory_support tracheostomy): on admission,
+                          before t0, or the time of the trach event
+10. new_imv               not on IMV at t0, IMV starting after t0 within follow-up
+    vfd_day0              earliest IMV start in the index ICU stay (or in progress at ICU arrival) near t0
+11. vfd                   ventilator-free days to day 28 from day 0; trach on admission excluded
+12. competing_risk        on IMV at t0, no trach on admission: first of extubation, death, trach from t0, else
+                          censored at follow-up end; hours on IMV before t0
+
+13. analytic              cohort, covariates and 2, 4-6, 9-12 joined on (cohort_definition, patient_id)
 """
 from datetime import timedelta
 
 from utils import Step
 
-step = Step(__file__, tables=["labs", "medication_admin_intermittent"],
-            upstream={"cohort": "01_cohort", "covariates": "02_covariates"})
+step = Step(__file__, tables=["labs", "medication_admin_intermittent", "airway"],
+            upstream={"cohort": "01_cohort", "covariates": "02_covariates", "resp_waterfall": "02_covariates"})
 phosphate = step.defs("phosphate")
 low, severe = phosphate["hypophosphatemia_below_mg_dl"], phosphate["severe_hypophosphatemia_below_mg_dl"]
 
@@ -143,7 +156,201 @@ step.table("phosphate_timeline", """
     ORDER BY d.cohort_definition, d.patient_id, d.drawn_at
 """, low=low, severe=severe)
 
-OUTCOME_TABLES = ["phosphate_baseline", "phosphate_outcomes", "phosphate_recheck", "repletion_per_rrt_day"]
+# Stage 2: respiratory.
+death_categories = step.defs("outcomes.death_discharge_categories")
+off_imv = timedelta(hours=step.defs("outcomes.respiratory.extubation_off_imv_hours"))
+
+step.table("imv_state", """
+    SELECT hospitalization_id, recorded_dttm, seq, coalesce(device_category = $imv, false) AS on_imv
+    FROM resp_waterfall
+""", imv=step.defs("respiratory.imv_device_category"))
+
+step.table("imv_state_lag", """
+    SELECT *, coalesce(lag(on_imv) OVER (PARTITION BY hospitalization_id ORDER BY seq), false) AS was_on_imv
+    FROM imv_state
+""")
+
+# Same gaps-and-islands numbering as 01: every row that starts IMV opens a new episode.
+step.table("imv_episode", """
+    WITH numbered AS (
+        SELECT *, sum(CASE WHEN on_imv AND NOT was_on_imv THEN 1 ELSE 0 END)
+                      OVER (PARTITION BY hospitalization_id ORDER BY seq ROWS UNBOUNDED PRECEDING) AS episode_seq
+        FROM imv_state_lag
+    )
+    SELECT hospitalization_id, episode_seq,
+           min(recorded_dttm) FILTER (WHERE on_imv) AS imv_start,
+           min(recorded_dttm) FILTER (WHERE NOT on_imv) AS imv_end
+    FROM numbered
+    WHERE episode_seq > 0
+    GROUP BY hospitalization_id, episode_seq
+""")
+
+step.table("imv_episode_next", """
+    SELECT *, lead(imv_start) OVER (PARTITION BY hospitalization_id ORDER BY episode_seq) AS next_imv_start
+    FROM imv_episode
+""")
+
+step.table("discharge_status", """
+    SELECT DISTINCT hospitalization_id, discharge_dttm, list_contains($death::VARCHAR[], discharge_category) AS died
+    FROM cohort
+""", death=death_categories)
+
+step.table("extubation", """
+    SELECT e.hospitalization_id, e.episode_seq, e.imv_end AS extubated_at
+    FROM imv_episode_next e
+    JOIN discharge_status d USING (hospitalization_id)
+    WHERE e.imv_end IS NOT NULL
+      AND (e.next_imv_start IS NULL OR e.next_imv_start > e.imv_end + $off::INTERVAL)
+      AND NOT (d.died AND d.discharge_dttm <= e.imv_end + $off::INTERVAL)
+""", off=off_imv)
+
+# Site-level: a site with the airway table uses it for everyone; otherwise respiratory_support.
+if step.loaded("airway"):
+    trach_source = "airway"
+    step.table("trach_evidence", """
+        SELECT hospitalization_id, min(placed_dttm) AS trach_at
+        FROM airway
+        WHERE lower(airway_category) = $trach
+        GROUP BY hospitalization_id
+    """, trach=step.defs("outcomes.respiratory.trach_airway_category"))
+else:
+    trach_source = "respiratory_support"
+    step.table("trach_evidence", """
+        SELECT hospitalization_id, min(recorded_dttm) AS trach_at
+        FROM resp_waterfall
+        WHERE tracheostomy = 1
+        GROUP BY hospitalization_id
+    """)
+
+step.table("trach", """
+    SELECT c.cohort_definition, c.patient_id, $source::VARCHAR AS trach_source,
+           coalesce(t.trach_at <= c.admission_dttm + $grace::INTERVAL, false) AS trach_on_admission,
+           coalesce(t.trach_at > c.admission_dttm + $grace::INTERVAL AND t.trach_at < c.t0, false) AS trach_before_t0,
+           CASE WHEN t.trach_at > c.admission_dttm + $grace::INTERVAL
+                THEN epoch(t.trach_at - c.t0) / 3600 END AS hours_to_trach
+    FROM cohort c
+    LEFT JOIN trach_evidence t ON t.hospitalization_id = c.hospitalization_id
+""", source=trach_source,
+     grace=timedelta(hours=step.defs("outcomes.respiratory.trach_on_admission_within_hours")))
+
+step.table("new_imv", """
+    WITH first_after_t0 AS (
+        SELECT c.cohort_definition, c.patient_id, min(e.imv_start) AS imv_start
+        FROM cohort c
+        JOIN imv_episode e ON e.hospitalization_id = c.hospitalization_id
+                          AND e.imv_start > c.t0 AND e.imv_start <= c.followup_end
+        GROUP BY c.cohort_definition, c.patient_id
+    )
+    SELECT c.cohort_definition, c.patient_id,
+           CASE WHEN NOT v.imv_at_t0 THEN f.imv_start IS NOT NULL END AS new_imv_after_t0,
+           CASE WHEN NOT v.imv_at_t0 THEN epoch(f.imv_start - c.t0) / 3600 END AS hours_to_new_imv
+    FROM cohort c
+    JOIN covariates v USING (cohort_definition, patient_id)
+    LEFT JOIN first_after_t0 f USING (cohort_definition, patient_id)
+""")
+
+step.table("vfd_day0", """
+    SELECT c.cohort_definition, c.patient_id, min(e.imv_start) AS day0
+    FROM cohort c
+    JOIN imv_episode e ON e.hospitalization_id = c.hospitalization_id
+    WHERE (e.imv_start BETWEEN c.icu_in AND c.icu_out
+           OR (e.imv_start < c.icu_in AND coalesce(e.imv_end > c.icu_in, true)))
+      AND e.imv_start BETWEEN c.t0 - $within::INTERVAL AND c.t0 + $within::INTERVAL
+    GROUP BY c.cohort_definition, c.patient_id
+""", within=timedelta(hours=step.defs("outcomes.respiratory.vfd_intubation_within_hours_of_t0")))
+
+vfd_days = step.defs("outcomes.respiratory.vfd_horizon_days")
+step.table("vfd", """
+    WITH base AS (
+        SELECT c.cohort_definition, c.patient_id, c.hospitalization_id, c.t0, c.discharge_dttm, d.day0,
+               d.day0 + $horizon::INTERVAL AS day_end, s.died
+        FROM cohort c
+        JOIN discharge_status s USING (hospitalization_id)
+        JOIN vfd_day0 d USING (cohort_definition, patient_id)
+        JOIN trach t USING (cohort_definition, patient_id)
+        WHERE NOT t.trach_on_admission
+    ), imv_hours AS (
+        SELECT b.cohort_definition, b.patient_id,
+               sum(epoch(least(coalesce(e.imv_end, b.discharge_dttm), b.day_end) - greatest(e.imv_start, b.day0))
+                   / 3600) AS hours
+        FROM base b
+        JOIN imv_episode e ON e.hospitalization_id = b.hospitalization_id
+                          AND e.imv_start < b.day_end AND coalesce(e.imv_end, b.discharge_dttm) > b.day0
+        GROUP BY b.cohort_definition, b.patient_id
+    ), liberated AS (
+        SELECT DISTINCT b.cohort_definition, b.patient_id, true AS liberated
+        FROM base b
+        JOIN extubation x ON x.hospitalization_id = b.hospitalization_id
+                         AND x.extubated_at > b.day0 AND x.extubated_at <= b.day_end
+    ), discharged_on_imv AS (
+        SELECT DISTINCT b.cohort_definition, b.patient_id, true AS discharged_on_imv
+        FROM base b
+        JOIN imv_episode e ON e.hospitalization_id = b.hospitalization_id AND e.imv_end IS NULL
+        WHERE b.discharge_dttm <= b.day_end
+    )
+    SELECT c.cohort_definition, c.patient_id,
+           b.day0 IS NOT NULL AS vfd_eligible,
+           epoch(b.day0 - c.t0) / 3600 AS vfd_day0_hours_from_t0,
+           CASE WHEN b.day0 IS NULL THEN NULL
+                WHEN b.died AND b.discharge_dttm <= b.day_end THEN 0
+                WHEN NOT coalesce(l.liberated, false) THEN 0
+                WHEN coalesce(o.discharged_on_imv, false) THEN 0
+                ELSE greatest(0, $days::DOUBLE - h.hours / 24) END AS vfd28
+    FROM cohort c
+    LEFT JOIN base b USING (cohort_definition, patient_id)
+    LEFT JOIN imv_hours h USING (cohort_definition, patient_id)
+    LEFT JOIN liberated l USING (cohort_definition, patient_id)
+    LEFT JOIN discharged_on_imv o USING (cohort_definition, patient_id)
+""", horizon=timedelta(days=vfd_days), days=vfd_days)
+
+# Tie-break for events at the same time, load-bearing for determinism: died, then trach, then extubated.
+step.table("competing_risk", """
+    WITH base AS (
+        SELECT c.cohort_definition, c.patient_id, c.hospitalization_id, c.t0, c.followup_end, c.discharge_dttm,
+               s.died, t.hours_to_trach, true AS eligible
+        FROM cohort c
+        JOIN discharge_status s USING (hospitalization_id)
+        JOIN covariates v USING (cohort_definition, patient_id)
+        JOIN trach t USING (cohort_definition, patient_id)
+        WHERE v.imv_at_t0 AND NOT t.trach_on_admission
+    ), events AS (
+        SELECT b.cohort_definition, b.patient_id, 'extubated' AS event, 3 AS priority,
+               epoch(min(x.extubated_at) - any_value(b.t0)) / 3600 AS hours
+        FROM base b
+        JOIN extubation x ON x.hospitalization_id = b.hospitalization_id
+                         AND x.extubated_at > b.t0 AND x.extubated_at <= b.followup_end
+        GROUP BY b.cohort_definition, b.patient_id
+        UNION ALL
+        SELECT cohort_definition, patient_id, 'died', 1, epoch(discharge_dttm - t0) / 3600
+        FROM base
+        WHERE died AND discharge_dttm <= followup_end
+        UNION ALL
+        SELECT cohort_definition, patient_id, 'trach', 2, hours_to_trach
+        FROM base
+        WHERE hours_to_trach > 0 AND hours_to_trach <= epoch(followup_end - t0) / 3600
+    ), first_event AS (
+        SELECT * FROM events
+        QUALIFY row_number() OVER (PARTITION BY cohort_definition, patient_id ORDER BY hours, priority) = 1
+    ), imv_before_t0 AS (
+        SELECT b.cohort_definition, b.patient_id, epoch(b.t0 - min(e.imv_start)) / 3600 AS hours
+        FROM base b
+        JOIN imv_episode e ON e.hospitalization_id = b.hospitalization_id AND e.imv_start <= b.t0
+                          AND (e.imv_end IS NULL OR e.imv_end > b.t0)
+        GROUP BY b.cohort_definition, b.patient_id, b.t0
+    )
+    SELECT c.cohort_definition, c.patient_id,
+           coalesce(b.eligible, false) AS cr_eligible,
+           CASE WHEN b.eligible THEN coalesce(f.event, 'censored') END AS cr_event,
+           CASE WHEN b.eligible THEN coalesce(f.hours, epoch(b.followup_end - b.t0) / 3600) END AS cr_hours,
+           i.hours AS imv_hours_before_t0
+    FROM cohort c
+    LEFT JOIN base b USING (cohort_definition, patient_id)
+    LEFT JOIN first_event f USING (cohort_definition, patient_id)
+    LEFT JOIN imv_before_t0 i USING (cohort_definition, patient_id)
+""")
+
+OUTCOME_TABLES = ["phosphate_baseline", "phosphate_outcomes", "phosphate_recheck", "repletion_per_rrt_day",
+                  "trach", "new_imv", "vfd", "competing_risk"]
 step.table("analytic", f"""
     SELECT *
     FROM cohort
@@ -169,7 +376,16 @@ for name in definitions:
             step.count(f"analytic {where} AND hypophos AND no_recheck_after_low IS NULL", name=name),
         f"{name}.phos_repletion_during_crrt":
             step.count(f"analytic {where} AND phos_repletion_mmol_during_crrt > 0", name=name),
+        f"{name}.new_imv_after_t0": step.count(f"analytic {where} AND new_imv_after_t0", name=name),
+        f"{name}.trach_on_admission": step.count(f"analytic {where} AND trach_on_admission", name=name),
+        f"{name}.trach_before_t0": step.count(f"analytic {where} AND trach_before_t0", name=name),
+        f"{name}.trach_source.{trach_source}": step.count(f"analytic {where}", name=name),
+        f"{name}.vfd_eligible": step.count(f"analytic {where} AND vfd_eligible", name=name),
+        f"{name}.cr_eligible": step.count(f"analytic {where} AND cr_eligible", name=name),
     }
+    for event in ("extubated", "died", "trach", "censored"):
+        counts[f"{name}.cr_event.{event}"] = step.count(f"analytic {where} AND cr_event = $event",
+                                                        name=name, event=event)
     for column in outcome_columns:
         counts[f"{name}.missing.{column}"] = step.count(f"analytic {where} AND {column} IS NULL", name=name)
 step.finish("analytic", counts=counts)

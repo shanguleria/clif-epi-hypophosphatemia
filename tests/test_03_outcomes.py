@@ -3,8 +3,10 @@
     .venv/bin/python tests/test_03_outcomes.py
 """
 import csv
+import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -32,10 +34,14 @@ def same(a, b):
     return a == b
 
 
+def run_step(script, config=DEV_CFG):
+    env = {**os.environ, "CLIF_CONFIG": str(config)}
+    return subprocess.run([sys.executable, str(ROOT / "code" / script)], env=env, capture_output=True, text=True)
+
+
 syn.main()
 for script in ("01_cohort.py", "02_covariates.py", "03_outcomes.py"):
-    r = subprocess.run([sys.executable, str(ROOT / "code" / script)], env={**os.environ, "CLIF_CONFIG": str(DEV_CFG)},
-                       capture_output=True, text=True)
+    r = run_step(script)
     check(f"{script} exits 0", r.returncode == 0, r.stderr[-2000:])
     if r.returncode:
         sys.exit(1)
@@ -72,6 +78,26 @@ for label, n in syn.OUTCOME_COUNTS.items():
     want = f"<{thr}" if 0 < n < thr else str(n)
     note = f" (true {n}, suppressed)" if want != str(n) else ""
     check(f"count {label} = {want}{note}", counts.get(label) == want, counts.get(label))
+
+# A site without the optional airway table: trach times come from respiratory_support.tracheostomy.
+no_airway = ROOT / "dev_data" / "no_airway"
+shutil.rmtree(no_airway, ignore_errors=True)
+shutil.copytree(ROOT / "dev_data" / "clif", no_airway / "clif", ignore=shutil.ignore_patterns("clif_airway.*"))
+cfg = {**json.loads(DEV_CFG.read_text()), "data_directory": str(no_airway / "clif"), "output_root": "output"}
+(no_airway / "config.json").write_text(json.dumps(cfg))
+for script in ("01_cohort.py", "02_covariates.py", "03_outcomes.py"):
+    r = run_step(script, no_airway / "config.json")
+    check(f"without airway: {script} exits 0", r.returncode == 0, r.stderr[-2000:])
+rel = con.execute(f"SELECT * FROM read_parquet('{no_airway / 'output/intermediate_phi/03_outcomes/analytic.parquet'}')")
+cols = [d[0] for d in rel.description]
+got = {(row[cols.index("cohort_definition")], row[cols.index("patient_id")]): dict(zip(cols, row))
+       for row in rel.fetchall()}
+for key, expected in syn.NO_AIRWAY_OUTCOMES.items():
+    g = got.get(key, {})
+    bad = {k: (g.get(k, "<no column>"), v) for k, v in expected.items() if not same(g.get(k), v)}
+    check(f"without airway: {key[0]}: {key[1]} trach", not bad, bad)
+log = (no_airway / "output/final_no_phi/logs/03_outcomes.log").read_text()
+check("without airway: log says the table was not provided", "table airway: not provided" in log)
 
 print(f"\n{sum(results)} passed, {len(results) - sum(results)} failed")
 sys.exit(0 if all(results) else 1)

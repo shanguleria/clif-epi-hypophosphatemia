@@ -1,6 +1,6 @@
 # Shared study definitions: identical at every site. Site-specific settings live in config.json.
 # Every key here must be read by some step; tests/test_all.py fails on one that is not.
-definition_version: "0.8.0"
+definition_version: "0.9.0"
 clif_version: "3.0.0"
 # CLIF 3.0 is unreleased; table and vocabulary names are pinned to this commit of the 3.0 branch.
 clif_spec_ref: "Common-Longitudinal-ICU-data-Format/CLIF@3ee2e0292d55017506d247deacc4edf5a1d0054d"
@@ -57,6 +57,12 @@ tables:
     columns: [hospitalization_id, recorded_dttm, device_name, device_category, mode_name, mode_category,
               tracheostomy, fio2_set, lpm_set, peep_set, tidal_volume_set, resp_rate_set, resp_rate_obs,
               pressure_support_set, peak_inspiratory_pressure_set]
+  # Concept maturity in 3.0, so not every site has it: when absent, tracheostomy comes from
+  # respiratory_support.tracheostomy.
+  airway:
+    file: airway
+    columns: [hospitalization_id, placed_dttm, airway_category]
+    optional: true
 
 # The loader sets values outside [min, max] to NULL, and where `unit` is given also values in
 # another unit (compared lower-case); a category with `units:` has a range per unit, and values in any
@@ -150,7 +156,8 @@ cohort:
   crrt_episode_gap_hours: 24
   # Phosphate outcomes: t0 to the earliest of CRRT end + this, ICU-stay end and hospital discharge.
   phosphate_window_after_crrt_end_hours: 48
-  # Longer-term outcomes: t0 to the earlier of t0 + this and hospital discharge.
+  # Longer-term outcomes: t0 to the earlier of t0 + this and hospital discharge. VFD-28 has its own
+  # clock (outcomes.respiratory.vfd_horizon_days, counted from intubation).
   followup_days: 28
 
 phosphate:
@@ -325,3 +332,15 @@ outcomes:
     recheck_within_hours: 72
   # Phosphate given t0 to CRRT end, divided by the started blocks of this many hours (at least one).
   rrt_day_hours: 24
+  respiratory:
+    # Successful extubation: IMV ends and does not resume for more than this many hours.
+    extubation_off_imv_hours: 48
+    # VFD day 0: the earliest IMV start in the index ICU stay within this many hours of t0, either side.
+    vfd_intubation_within_hours_of_t0: 72
+    # Counted from VFD day 0, not t0; cohort.followup_days is the same length counted from t0.
+    vfd_horizon_days: 28
+    trach_airway_category: trach
+    # First trach evidence at or before admission + this many hours = trach on admission.
+    trach_on_admission_within_hours: 24
+  # In-hospital death: discharge to one of these, timed at discharge_dttm.
+  death_discharge_categories: [expired, hospice]

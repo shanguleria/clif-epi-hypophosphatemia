@@ -318,6 +318,51 @@ add_phos("h07a", 12, 2.0)
 add_dose("h03", 15, "sodium_phosphate", "phosphate_repletion", "iv", 10.0, "mmol")
 add_dose("h03", 30, "sodium_phosphate", "phosphate_repletion", "iv", 5.0, "mmol")
 
+# 03 stage 2: respiratory outcomes. New IMV rows use the device name "vent a", so 02's most common named IMV
+# device stays "vent a". Admission is hour 0 for all of these; the trach-on-admission cut-off is hour 24.
+airway = []
+
+
+def add_airway(hid, at, category):
+    airway.append(dict(hospitalization_id=hid, airway_id=f"{hid}-{len(airway)}", placed_dttm=t(at), removed_dttm=None,
+                       airway_category=category, airway_size=7.5, is_cuffed=1))
+
+
+def set_discharge(hid, category):
+    next(h for h in hosp if h["hospitalization_id"] == hid)["discharge_category"] = category
+
+
+# p01 (t0 10) IMV at 5, extubated at 20, reintubated at 40 (inside 48 h: not a success), extubated at 60 for
+#     good. VFD day 0 = 5; 15 + 20 = 35 h on IMV. Competing risk: extubated at 60 (50 h after t0)
+add_resp("h01", 5, "imv", "vent a"); add_resp("h01", 20, "nasal_cannula", "nc")
+add_resp("h01", 40, "imv", "vent a"); add_resp("h01", 60, "nasal_cannula", "nc")
+# p03 (t0 10, ICU from 2) intubated at 1, before ICU arrival: day 0 = 1. Trach at 198 (airway) or 200
+#     (respiratory_support), trach collar at 250. Competing risk: trach first. VFD: 249 h on IMV
+add_resp("h03", 1, "imv", "vent a"); add_resp("h03", 200, "imv", "vent a", tracheostomy=1)
+add_resp("h03", 250, "trach_collar", tracheostomy=1)
+add_airway("h03", 1, "ett"); add_airway("h03", 198, "trach")
+# p05 (t0 50) nasal cannula after t0, new IMV at 80 still on at the last row (120), discharged alive to an
+#     LTACH: VFD 0. Not on IMV at t0, so not in the competing-risk set
+add_resp("h05", 51, "nasal_cannula", "nc"); add_resp("h05", 80, "imv", "vent a"); add_resp("h05", 120, "imv", "vent a")
+set_discharge("h05", "ltach")
+# p10 (t0 105) trach at 84 (airway) or 85 (respiratory_support, planted for 02): after the cut-off, before t0.
+#     IMV 85-90: VFD day 0 = 85, 5 h on IMV
+add_airway("h10", 60, "ett"); add_airway("h10", 84, "trach")
+# p12 (t0 70) IMV from 50 to the end of its respiratory data, discharged home at 400: censored, VFD 0
+# p13 (t0 70) IMV 50-56, liberated to T-piece before t0: VFD day 0 = 50, 6 h on IMV
+# p14 (t0 80, ICU from 70) IMV at 75, extubated at 380, died at 400 (inside 48 h): not a success; VFD 0
+add_resp("h14", 75, "imv", "vent a"); add_resp("h14", 380, "nasal_cannula", "nc"); set_discharge("h14", "expired")
+# p15 (t0 100) IMV at 90, extubated at 370, discharged home at 400 (inside 48 h, alive): a success at 370
+add_resp("h15", 90, "imv", "vent a"); add_resp("h15", 370, "nasal_cannula", "nc")
+# p16 (with_avvh, t0 10) IMV at 100, 90 h after t0: new IMV, but too late for the VFD cohort
+add_resp("h16", 100, "imv", "vent a"); add_resp("h16", 120, "nasal_cannula", "nc")
+# p17 trach before admission (airway) / trach collar with a trach at hour 1: trach on admission, excluded from
+#     VFD and competing risk. IMV at 40: on IMV at primary t0 (50); new IMV after with_avvh t0 (10)
+add_resp("h17", 1, "trach_collar", "tc", tracheostomy=1); add_resp("h17", 40, "imv", "vent a", tracheostomy=1)
+add_airway("h17", -100, "trach")
+# An NPA never counts as a trach
+add_airway("h01", 15, "npa")
+
 # Site CRRT fluids (config.dev.json): fluid A until 2025-01-02, fluid B (phosphate) from then, by t0's
 # local date. t0 at hour 10 is 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
 CRRT_FLUIDS = [
@@ -394,12 +439,15 @@ _STAGE4 = {
     "p11": dict(sf_min=96 / 0.21, sf_fio2_source="room_air_default"),
     "p12": dict(imv_at_t0=True, pf_min=90 / 0.45, pf_fio2_source="carried_forward"),
     "p13": dict(pf_min=90 / 0.6, pf_fio2_source="carried_forward"),
+    # IMV charted before t0 for the 03 respiratory outcomes
+    "p01": dict(imv_at_t0=True), "p03": dict(imv_at_t0=True), "p15": dict(imv_at_t0=True),
 }
 for _d in ("primary", "with_avvh"):
     for _pid in ("p07", "p09", "p10", "p12"):
         COVARIATES.setdefault((_d, _pid), {})
 for (_d, _pid), _v in COVARIATES.items():
     _v.update({**_STAGE4_NONE, **_STAGE4.get(_pid, {})})
+COVARIATES[("primary", "p17")]["imv_at_t0"] = True
 
 # (hospitalization_id, hour) -> expected resp_waterfall values. s(h) is the scaffold row in hour h.
 WATERFALL = {
@@ -453,8 +501,8 @@ COVARIATE_COUNTS = {
         "pf_pairs.charted": 1, "pf_pairs.carried_forward": 4, "pf_pairs.room_air_default": 0, "pf_pairs.no_fio2": 2,
         "sf_pairs.charted": 2, "sf_pairs.carried_forward": 2, "sf_pairs.room_air_default": 1, "sf_pairs.no_fio2": 3,
     }.items()},
-    "primary.no_resp_support_before_t0": 6,
-    "with_avvh.no_resp_support_before_t0": 7,
+    "primary.no_resp_support_before_t0": 1,
+    "with_avvh.no_resp_support_before_t0": 2,
     "primary.kdigo_stage.3": 2,
     "primary.bilirubin_total_source.fallback": 2,
     "primary.missing.nee_max": 3,
@@ -543,6 +591,43 @@ def _outcomes(pid, cohort_row):
 
 
 OUTCOMES = {(d, pid): _outcomes(pid, row) for d, rows in EXPECTED["cohort"].items() for pid, row in rows.items()}
+
+# Stage 2. Hours are from t0. new_imv_after_t0 is missing for patients on IMV at t0.
+_RESP_NONE = dict(trach_source="airway", new_imv_after_t0=False, hours_to_new_imv=None, trach_on_admission=False,
+                  trach_before_t0=False, hours_to_trach=None, vfd_eligible=False, vfd_day0_hours_from_t0=None,
+                  vfd28=None, cr_eligible=False, cr_event=None, cr_hours=None, imv_hours_before_t0=None)
+
+
+def _vfd(day0, imv_hours):
+    return dict(vfd_eligible=True, vfd_day0_hours_from_t0=day0, vfd28=28 - imv_hours / 24 if imv_hours is not None else 0)
+
+
+def _cr(event, hours, imv_before):
+    return dict(new_imv_after_t0=None, cr_eligible=True, cr_event=event, cr_hours=hours, imv_hours_before_t0=imv_before)
+
+
+_RESP = {
+    "p01": {**_vfd(-5.0, 35), **_cr("extubated", 50.0, 5.0)},
+    "p03": {**_vfd(-9.0, 249), **_cr("trach", 188.0, 9.0), "hours_to_trach": 188.0},
+    "p05": {**_vfd(30.0, None), "new_imv_after_t0": True, "hours_to_new_imv": 30.0},
+    "p07": {**_vfd(-8.0, 10), **_cr("extubated", 2.0, 8.0)},
+    "p10": {**_vfd(-20.0, 5), "trach_before_t0": True, "hours_to_trach": -21.0},
+    "p12": {**_vfd(-20.0, None), **_cr("censored", 330.0, 20.0)},
+    "p13": _vfd(-20.0, 6),
+    "p14": {**_vfd(-5.0, None), **_cr("died", 320.0, 5.0)},
+    "p15": {**_vfd(-10.0, 280), **_cr("extubated", 270.0, 10.0)},
+}
+for (_d, _pid), _v in OUTCOMES.items():
+    _v.update({**_RESP_NONE, **_RESP.get(_pid, {})})
+OUTCOMES[("primary", "p17")].update(trach_on_admission=True, new_imv_after_t0=None)
+OUTCOMES[("with_avvh", "p17")].update(trach_on_admission=True, new_imv_after_t0=True, hours_to_new_imv=30.0)
+OUTCOMES[("with_avvh", "p16")].update(new_imv_after_t0=True, hours_to_new_imv=90.0)
+# A site without the airway table: trach times come from respiratory_support.tracheostomy instead
+NO_AIRWAY_OUTCOMES = {
+    ("primary", "p03"): dict(trach_source="respiratory_support", hours_to_trach=190.0, cr_event="trach", cr_hours=190.0),
+    ("primary", "p10"): dict(trach_source="respiratory_support", hours_to_trach=-20.0, trach_before_t0=True),
+    ("primary", "p17"): dict(trach_source="respiratory_support", trach_on_admission=True, hours_to_trach=None),
+}
 # ("primary", "p01") phosphate timeline: hours from t0 -> value (the 72 h lookback to the window end)
 TIMELINE_P01 = {-5.0: 3.5, 10.0: 3.0, 20.0: 2.2, 95.0: 1.4}
 OUTCOME_COUNTS = {
@@ -551,6 +636,11 @@ OUTCOME_COUNTS = {
         "no_recheck_after_low.window_too_short": 1, "phos_repletion_during_crrt": 2}.items()},
     "primary.patients": 12, "primary.phosphate_not_measured_after_t0": 8,
     "with_avvh.patients": 13, "with_avvh.phosphate_not_measured_after_t0": 9,
+    **{f"{d}.{k}": n for d in ("primary", "with_avvh") for k, n in {
+        "trach_on_admission": 1, "trach_before_t0": 1, "vfd_eligible": 9, "cr_eligible": 6,
+        "cr_event.extubated": 3, "cr_event.died": 1, "cr_event.trach": 1, "cr_event.censored": 1}.items()},
+    "primary.new_imv_after_t0": 1, "with_avvh.new_imv_after_t0": 3,
+    "primary.trach_source.airway": 12, "with_avvh.trach_source.airway": 13,
 }
 
 
@@ -561,7 +651,7 @@ def main():
                        ("patient", list(patients.values())), ("vitals", vitals), ("hospital_diagnosis", dx),
                        ("medication_admin_continuous", med_continuous),
                        ("medication_admin_intermittent", med_intermittent),
-                       ("input", fluid_in), ("output", fluid_out), ("mcs", mcs)]:
+                       ("input", fluid_in), ("output", fluid_out), ("mcs", mcs), ("airway", airway)]:
         pd.DataFrame(rows).to_parquet(data / f"clif_{name}.parquet", index=False)
     pd.DataFrame(resp).astype({**{c: "float64" for c in RESP_SETTINGS}, "tracheostomy": "Int64"}).to_parquet(
         data / "clif_respiratory_support.parquet", index=False)
