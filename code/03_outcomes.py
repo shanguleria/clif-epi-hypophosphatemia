@@ -26,13 +26,15 @@ Stage 2: respiratory, from the respiratory waterfall built in 02. "IMV" = device
 11. vfd                   ventilator-free days to day 28 from day 0; trach on admission excluded
 12. competing_risk        on IMV at t0, no trach on admission: first of extubation, death, trach from t0, else
                           censored at follow-up end; hours on IMV before t0
+13. extubation_time       first successful extubation: hours from VFD day 0 (VFD cohort), and hours from t0
+                          (anyone, whatever came first in 12)
 
 Stage 3: hospital.
    last_vital             each hospitalization's last recorded vital sign
-13. hospital_outcomes     in-hospital death, timed at discharge and, to compare, at the last vital sign; ICU
+14. hospital_outcomes     in-hospital death, timed at discharge and, to compare, at the last vital sign; ICU
                           and hospital length of stay
 
-14. analytic              cohort, covariates and 2, 4-6, 9-13 joined on (cohort_definition, patient_id)
+15. analytic              cohort, covariates and 2, 4-6, 9-14 joined on (cohort_definition, patient_id)
 """
 from datetime import timedelta
 
@@ -354,6 +356,30 @@ step.table("competing_risk", """
     LEFT JOIN imv_before_t0 i USING (cohort_definition, patient_id)
 """)
 
+step.table("extubation_time", """
+    WITH from_day0 AS (
+        SELECT d.cohort_definition, d.patient_id, epoch(min(x.extubated_at) - any_value(d.day0)) / 3600 AS hours
+        FROM vfd_day0 d
+        JOIN cohort c USING (cohort_definition, patient_id)
+        JOIN extubation x ON x.hospitalization_id = c.hospitalization_id
+                         AND x.extubated_at > d.day0 AND x.extubated_at <= d.day0 + $horizon::INTERVAL
+        GROUP BY d.cohort_definition, d.patient_id
+    ), after_t0 AS (
+        SELECT c.cohort_definition, c.patient_id, epoch(min(x.extubated_at) - any_value(c.t0)) / 3600 AS hours
+        FROM cohort c
+        JOIN extubation x ON x.hospitalization_id = c.hospitalization_id
+                         AND x.extubated_at > c.t0 AND x.extubated_at <= c.followup_end
+        GROUP BY c.cohort_definition, c.patient_id
+    )
+    SELECT c.cohort_definition, c.patient_id,
+           CASE WHEN v.vfd_eligible THEN f.hours END AS hours_to_extubation_from_vfd_day0,
+           a.hours AS hours_to_extubation_after_t0
+    FROM cohort c
+    JOIN vfd v USING (cohort_definition, patient_id)
+    LEFT JOIN from_day0 f USING (cohort_definition, patient_id)
+    LEFT JOIN after_t0 a USING (cohort_definition, patient_id)
+""", horizon=timedelta(days=vfd_days))
+
 # Stage 3: hospital. discharge_dttm is the death time used elsewhere; the last vital sign is an alternative
 # for sensitivity analysis.
 step.table("last_vital", """
@@ -376,7 +402,7 @@ step.table("hospital_outcomes", """
 """)
 
 OUTCOME_TABLES = ["phosphate_baseline", "phosphate_outcomes", "phosphate_recheck", "repletion_per_rrt_day",
-                  "trach", "new_imv", "vfd", "competing_risk", "hospital_outcomes"]
+                  "trach", "new_imv", "vfd", "competing_risk", "extubation_time", "hospital_outcomes"]
 step.table("analytic", f"""
     SELECT *
     FROM cohort

@@ -629,6 +629,15 @@ for (_d, _pid), _v in OUTCOMES.items():
 OUTCOMES[("primary", "p17")].update(trach_on_admission=True, new_imv_after_t0=None)
 OUTCOMES[("with_avvh", "p17")].update(trach_on_admission=True, new_imv_after_t0=True, hours_to_new_imv=30.0)
 OUTCOMES[("with_avvh", "p16")].update(new_imv_after_t0=True, hours_to_new_imv=90.0)
+# First successful extubation: (hours from VFD day 0, hours from t0). p01 counts its second extubation (the
+# first was followed by reintubation); p03 is liberated to trach collar after the trach that was its competing
+# event; p10 and p13 are extubated before t0; p14 died within 48 h; p16 is extubated after t0 but is outside
+# the VFD cohort; p05, p12 and p17 are still on IMV at the end of their respiratory data.
+_EXTUBATION = {"p01": (55.0, 50.0), "p03": (249.0, 240.0), "p07": (10.0, 2.0), "p10": (5.0, None),
+               "p13": (6.0, None), "p15": (280.0, 270.0), "p16": (None, 110.0)}
+for (_d, _pid), _v in OUTCOMES.items():
+    _from_day0, _after_t0 = _EXTUBATION.get(_pid, (None, None))
+    _v.update(hours_to_extubation_from_vfd_day0=_from_day0, hours_to_extubation_after_t0=_after_t0)
 # Stage 3. Hours from t0; length of stay in days. ICU stays end at 300 except p10 (120); discharge is at 400
 # except p01 (1000); admission at 0.
 _DEATHS = {"p09": dict(death_hours_from_t0=390.0, death_last_vital_hours_from_t0=385.0, death_time_gap_hours=5.0),

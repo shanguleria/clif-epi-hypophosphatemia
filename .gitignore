@@ -13,6 +13,7 @@ TASK.md
 
 # Holds local data paths; commit config.example.json only
 config/config.json
+config/definitions_register.yaml
 
 # Patient-level, never committed
 output/intermediate_phi/

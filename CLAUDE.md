@@ -7,6 +7,10 @@
   Lessons: `.claude/lessons.md`.
 - CLIF 3.0 field and vocabulary evidence: `docs/clif_3_0_spec_check.md` (local only, gitignored).
   Plain-language guide to 01: `docs/cohort_walkthrough.md` (local only).
+- Definitions register (local, gitignored): `config/definitions_register.yaml` maps every definition to
+  its TASK.md bullet, decisions, config keys (names only; values live in `definitions.yaml`), code, columns
+  and synthetic tests. `tests/test_99_definitions_register.py` enforces it and writes
+  `docs/definitions_register.md`. Any new config key or analytic column needs a register entry.
 
 ## Architecture
 - Python 01–03 build a one-row-per-patient analytic dataset. R 04 onward reads it from

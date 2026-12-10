@@ -97,6 +97,15 @@ step's `counts.csv` reports the number of values blanked per table and category.
 All thresholds, windows and vocabularies live in `config/definitions.yaml`. Every key in that file is
 read by some step, and `tests/test_all.py` fails if one is not.
 
+**Definitions register (local).** The study team keeps a private register,
+`config/definitions_register.yaml` (gitignored), that traces every cohort rule, covariate and outcome to
+the study brief, the decisions behind it, the config keys it uses, the code that computes it, the
+analytic columns it owns and the synthetic patients that test it. It names keys, never values: values
+live only in `definitions.yaml`. Where the register is present, `tests/test_99_definitions_register.py`
+fails when a config key or analytic column has no owner or when the brief has changed since the register
+was reviewed, and writes a readable copy with current values to `docs/definitions_register.md`. Where it
+is absent (other sites), the test is skipped.
+
 ## Configuration
 
 ```bash
@@ -193,7 +202,7 @@ case. The test runs the pipeline on those fixtures and checks every result again
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
 | `02_covariates` | Python | Covariates at t0, one row per cohort row: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR and KDIGO stage before t0; IMV at t0 and the lowest P/F and S/F before t0. Also saves the respiratory waterfall (`resp_waterfall.parquet`) for 03 |
-| `03_outcomes` | Python | Writes the analytic dataset (`analytic.parquet`: cohort + covariates + outcomes, one row per `cohort_definition` and patient). Phosphate: baseline value; over the phosphate window, hypophosphatemia and severe hypophosphatemia (missing when no phosphate is drawn), hours to each, nadir, hours hypophosphatemic (each value held to the next draw, at most 72 h), a no-recheck-after-low flag, and phosphate repletion per CRRT day; a long `phosphate_timeline.parquet`. Respiratory: new IMV after CRRT start, successful extubation (48 h off IMV), tracheostomy (on admission, before t0, or event time), VFD-28 from intubation, and competing-risk columns (on IMV at t0; extubation, death or trach from CRRT start). Hospital: in-hospital death timed at discharge and at the last vital sign, ICU length of stay (merged index stay) and hospital length of stay |
+| `03_outcomes` | Python | Writes the analytic dataset (`analytic.parquet`: cohort + covariates + outcomes, one row per `cohort_definition` and patient). Phosphate: baseline value; over the phosphate window, hypophosphatemia and severe hypophosphatemia (missing when no phosphate is drawn), hours to each, nadir, hours hypophosphatemic (each value held to the next draw, at most 72 h), a no-recheck-after-low flag, and phosphate repletion per CRRT day; a long `phosphate_timeline.parquet`. Respiratory: new IMV after CRRT start, time of successful extubation (48 h off IMV; from intubation and from CRRT start), tracheostomy (on admission, before t0, or event time), VFD-28 from intubation, and competing-risk columns (on IMV at t0; extubation, death or trach from CRRT start). Hospital: in-hospital death timed at discharge and at the last vital sign, ICU length of stay (merged index stay) and hospital length of stay |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 
 ## Project structure
@@ -219,7 +228,8 @@ clif-epi-hypophosphatemia/
 │   ├── test_all.py                runs every step's test, then checks every definition is used
 │   ├── test_01_cohort.py
 │   ├── test_02_covariates.py
-│   └── test_03_outcomes.py
+│   ├── test_03_outcomes.py
+│   └── test_99_definitions_register.py   the local register against config, code and the brief
 ├── docs/                          planning notes and guides; local only, gitignored
 ├── references/                    literature PDFs; local only, gitignored
 └── output/
