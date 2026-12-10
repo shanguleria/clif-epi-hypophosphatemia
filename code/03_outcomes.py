@@ -27,13 +27,18 @@ Stage 2: respiratory, from the respiratory waterfall built in 02. "IMV" = device
 12. competing_risk        on IMV at t0, no trach on admission: first of extubation, death, trach from t0, else
                           censored at follow-up end; hours on IMV before t0
 
-13. analytic              cohort, covariates and 2, 4-6, 9-12 joined on (cohort_definition, patient_id)
+Stage 3: hospital.
+   last_vital             each hospitalization's last recorded vital sign
+13. hospital_outcomes     in-hospital death, timed at discharge and, to compare, at the last vital sign; ICU
+                          and hospital length of stay
+
+14. analytic              cohort, covariates and 2, 4-6, 9-13 joined on (cohort_definition, patient_id)
 """
 from datetime import timedelta
 
 from utils import Step
 
-step = Step(__file__, tables=["labs", "medication_admin_intermittent", "airway"],
+step = Step(__file__, tables=["labs", "medication_admin_intermittent", "airway", "vitals"],
             upstream={"cohort": "01_cohort", "covariates": "02_covariates", "resp_waterfall": "02_covariates"})
 phosphate = step.defs("phosphate")
 low, severe = phosphate["hypophosphatemia_below_mg_dl"], phosphate["severe_hypophosphatemia_below_mg_dl"]
@@ -349,8 +354,29 @@ step.table("competing_risk", """
     LEFT JOIN imv_before_t0 i USING (cohort_definition, patient_id)
 """)
 
+# Stage 3: hospital. discharge_dttm is the death time used elsewhere; the last vital sign is an alternative
+# for sensitivity analysis.
+step.table("last_vital", """
+    SELECT hospitalization_id, max(recorded_dttm) AS last_vital_at
+    FROM vitals
+    WHERE vital_value IS NOT NULL AND hospitalization_id IN (SELECT hospitalization_id FROM cohort)
+    GROUP BY hospitalization_id
+""")
+
+step.table("hospital_outcomes", """
+    SELECT c.cohort_definition, c.patient_id, s.died AS in_hospital_death,
+           CASE WHEN s.died THEN epoch(c.discharge_dttm - c.t0) / 3600 END AS death_hours_from_t0,
+           CASE WHEN s.died THEN epoch(v.last_vital_at - c.t0) / 3600 END AS death_last_vital_hours_from_t0,
+           CASE WHEN s.died THEN epoch(c.discharge_dttm - v.last_vital_at) / 3600 END AS death_time_gap_hours,
+           epoch(c.icu_out - c.icu_in) / 86400 AS icu_los_days,
+           epoch(c.discharge_dttm - c.admission_dttm) / 86400 AS hospital_los_days
+    FROM cohort c
+    JOIN discharge_status s USING (hospitalization_id)
+    LEFT JOIN last_vital v USING (hospitalization_id)
+""")
+
 OUTCOME_TABLES = ["phosphate_baseline", "phosphate_outcomes", "phosphate_recheck", "repletion_per_rrt_day",
-                  "trach", "new_imv", "vfd", "competing_risk"]
+                  "trach", "new_imv", "vfd", "competing_risk", "hospital_outcomes"]
 step.table("analytic", f"""
     SELECT *
     FROM cohort
@@ -382,7 +408,15 @@ for name in definitions:
         f"{name}.trach_source.{trach_source}": step.count(f"analytic {where}", name=name),
         f"{name}.vfd_eligible": step.count(f"analytic {where} AND vfd_eligible", name=name),
         f"{name}.cr_eligible": step.count(f"analytic {where} AND cr_eligible", name=name),
+        f"{name}.in_hospital_death": step.count(f"analytic {where} AND in_hospital_death", name=name),
+        f"{name}.death_without_vitals":
+            step.count(f"analytic {where} AND in_hospital_death AND death_last_vital_hours_from_t0 IS NULL", name=name),
+        f"{name}.death_last_vital_after_discharge":
+            step.count(f"analytic {where} AND death_time_gap_hours < 0", name=name),
     }
+    for category in death_categories:
+        counts[f"{name}.death.{category}"] = step.count(
+            f"analytic {where} AND in_hospital_death AND discharge_category = $category", name=name, category=category)
     for event in ("extubated", "died", "trach", "censored"):
         counts[f"{name}.cr_event.{event}"] = step.count(f"analytic {where} AND cr_event = $event",
                                                         name=name, event=event)

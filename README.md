@@ -49,7 +49,8 @@ severity; respiratory):
 |---|---|---|
 | `airway` *(optional)* | `hospitalization_id`, `placed_dttm`, `airway_category` | `airway_category = trach`. A site without this table takes trach times from `respiratory_support.tracheostomy` |
 
-In-hospital death is `hospitalization.discharge_category` ∈ {`expired`, `hospice`}, timed at `discharge_dttm`.
+In-hospital death is `hospitalization.discharge_category` ∈ {`expired`, `hospice`}, timed at `discharge_dttm`. A second
+death time, the last `vitals` row with a value (any category), is carried for sensitivity analysis.
 
 **Respiratory waterfall.** `code/resp_waterfall.py` is a DuckDB port of clifpy 0.4.9's
 `process_resp_support_waterfall` (forward fill only), because clifpy compares against CLIF 2.1 spellings
@@ -192,7 +193,7 @@ case. The test runs the pipeline on those fixtures and checks every result again
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
 | `02_covariates` | Python | Covariates at t0, one row per cohort row: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR and KDIGO stage before t0; IMV at t0 and the lowest P/F and S/F before t0. Also saves the respiratory waterfall (`resp_waterfall.parquet`) for 03 |
-| `03_outcomes` | Python | *In progress.* Writes the analytic dataset (`analytic.parquet`: cohort + covariates + outcomes, one row per `cohort_definition` and patient). Done: baseline phosphate; over the phosphate window, hypophosphatemia and severe hypophosphatemia (missing when no phosphate is drawn), hours to each, nadir, hours hypophosphatemic (each value held to the next draw, at most 72 h), a no-recheck-after-low flag, and phosphate repletion per CRRT day; a long `phosphate_timeline.parquet`. Respiratory: new IMV after CRRT start, successful extubation (48 h off IMV), tracheostomy (on admission, before t0, or event time), VFD-28 from intubation, and competing-risk columns (on IMV at t0; extubation, death or trach from CRRT start). To come: hospital outcomes |
+| `03_outcomes` | Python | Writes the analytic dataset (`analytic.parquet`: cohort + covariates + outcomes, one row per `cohort_definition` and patient). Phosphate: baseline value; over the phosphate window, hypophosphatemia and severe hypophosphatemia (missing when no phosphate is drawn), hours to each, nadir, hours hypophosphatemic (each value held to the next draw, at most 72 h), a no-recheck-after-low flag, and phosphate repletion per CRRT day; a long `phosphate_timeline.parquet`. Respiratory: new IMV after CRRT start, successful extubation (48 h off IMV), tracheostomy (on admission, before t0, or event time), VFD-28 from intubation, and competing-risk columns (on IMV at t0; extubation, death or trach from CRRT start). Hospital: in-hospital death timed at discharge and at the last vital sign, ICU length of stay (merged index stay) and hospital length of stay |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 
 ## Project structure

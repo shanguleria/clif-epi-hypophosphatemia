@@ -363,6 +363,13 @@ add_airway("h17", -100, "trach")
 # An NPA never counts as a trach
 add_airway("h01", 15, "npa")
 
+# 03 stage 3: in-hospital death, at discharge (hour 400) and at the last vital sign.
+# p09 hospice, last vital at 395: 5 h before discharge. p14 (expired, planted above) has a vital at 401, after
+# discharge. p16 (with_avvh only) expired with no vitals at all
+set_discharge("h09", "hospice"); add_vital("h09", 390, "heart_rate", 80.0); add_vital("h09", 395, "heart_rate", 60.0)
+add_vital("h14", 401, "heart_rate", 0.0)
+set_discharge("h16", "expired")
+
 # Site CRRT fluids (config.dev.json): fluid A until 2025-01-02, fluid B (phosphate) from then, by t0's
 # local date. t0 at hour 10 is 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
 CRRT_FLUIDS = [
@@ -622,6 +629,18 @@ for (_d, _pid), _v in OUTCOMES.items():
 OUTCOMES[("primary", "p17")].update(trach_on_admission=True, new_imv_after_t0=None)
 OUTCOMES[("with_avvh", "p17")].update(trach_on_admission=True, new_imv_after_t0=True, hours_to_new_imv=30.0)
 OUTCOMES[("with_avvh", "p16")].update(new_imv_after_t0=True, hours_to_new_imv=90.0)
+# Stage 3. Hours from t0; length of stay in days. ICU stays end at 300 except p10 (120); discharge is at 400
+# except p01 (1000); admission at 0.
+_DEATHS = {"p09": dict(death_hours_from_t0=390.0, death_last_vital_hours_from_t0=385.0, death_time_gap_hours=5.0),
+           "p14": dict(death_hours_from_t0=320.0, death_last_vital_hours_from_t0=321.0, death_time_gap_hours=-1.0),
+           "p16": dict(death_hours_from_t0=390.0)}
+for (_d, _pid), _v in OUTCOMES.items():
+    _row = EXPECTED["cohort"][_d][_pid]
+    _v.update({"in_hospital_death": _pid in _DEATHS, "death_hours_from_t0": None,
+               "death_last_vital_hours_from_t0": None, "death_time_gap_hours": None, **_DEATHS.get(_pid, {})},
+              icu_los_days=((120 if _pid == "p10" else 300) - _row[5]) / 24,
+              hospital_los_days=(1000 if _pid == "p01" else 400) / 24)
+
 # A site without the airway table: trach times come from respiratory_support.tracheostomy instead
 NO_AIRWAY_OUTCOMES = {
     ("primary", "p03"): dict(trach_source="respiratory_support", hours_to_trach=190.0, cr_event="trach", cr_hours=190.0),
@@ -641,6 +660,10 @@ OUTCOME_COUNTS = {
         "cr_event.extubated": 3, "cr_event.died": 1, "cr_event.trach": 1, "cr_event.censored": 1}.items()},
     "primary.new_imv_after_t0": 1, "with_avvh.new_imv_after_t0": 3,
     "primary.trach_source.airway": 12, "with_avvh.trach_source.airway": 13,
+    **{f"{d}.{k}": n for d in ("primary", "with_avvh") for k, n in {
+        "death_last_vital_after_discharge": 1, "death.hospice": 1}.items()},
+    "primary.in_hospital_death": 2, "primary.death.expired": 1, "primary.death_without_vitals": 0,
+    "with_avvh.in_hospital_death": 3, "with_avvh.death.expired": 2, "with_avvh.death_without_vitals": 1,
 }
 
 
