@@ -1,6 +1,6 @@
 # Shared study definitions: identical at every site. Site-specific settings live in config.json.
 # Every key here must be read by some step; tests/test_all.py fails on one that is not.
-definition_version: "0.7.0"
+definition_version: "0.8.0"
 clif_version: "3.0.0"
 # CLIF 3.0 is unreleased; table and vocabulary names are pinned to this commit of the 3.0 branch.
 clif_spec_ref: "Common-Longitudinal-ICU-data-Format/CLIF@3ee2e0292d55017506d247deacc4edf5a1d0054d"
@@ -157,6 +157,7 @@ phosphate:
   lab_category: phosphate
   specimen_category: plasma_blood
   hypophosphatemia_below_mg_dl: 2.5
+  severe_hypophosphatemia_below_mg_dl: 1.5
   # The pre-t0 exclusion and has_baseline_phosphate look back this far.
   lookback_before_t0_hours: 72
 
@@ -314,3 +315,13 @@ respiratory:
   fill_break_device_categories: [trach_collar, t_piece]
   fill_columns: [fio2_set, lpm_set, peep_set, tidal_volume_set, pressure_support_set, resp_rate_set,
                  resp_rate_obs, peak_inspiratory_pressure_set]
+
+# 03 outcomes. Phosphate outcomes use the phosphate window (cohort.phosphate_window_end).
+outcomes:
+  phosphate:
+    # A draw's value holds until the next draw, the window end, or this many hours.
+    value_holds_max_hours: 72
+    # no_recheck_after_low: no further draw within this many hours of the first low draw.
+    recheck_within_hours: 72
+  # Phosphate given t0 to CRRT end, divided by the started blocks of this many hours (at least one).
+  rrt_day_hours: 24

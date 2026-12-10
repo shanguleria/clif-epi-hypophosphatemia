@@ -301,6 +301,23 @@ add_lab("h13", 52, "po2_arterial", 90.0, unit="mmhg"); add_vital("h13", 56.5, "s
 # p03: PaO2 with no respiratory support charted at all: no FiO2
 add_lab("h03", 8, "po2_arterial", 90.0, unit="mmhg")
 
+# 03 stage 1: phosphate outcomes over the phosphate window (from t0, both ends included).
+# p01 (t0 10, window to 108) 3.0 at 20; 2.2 and 2.6 at 30 (same time: the lower, so low); 1.4 at 105; 1.0 at
+#     120 is after the window. Held: 20-30 (10 h), 30-102 (72 h cap), 105-108 (3 h): 85 h observed, 75 low.
+#     Low at 20 h, severe at 95 h; no draw within 72 h of the first low, inside the window: no recheck
+add_phos("h01", 20, 3.0); add_phos("h01", 30, 2.2); add_phos("h01", 30, 2.6); add_phos("h01", 105, 1.4)
+add_phos("h01", 120, 1.0)
+# p05 (t0 50, window to 118) 3.2 at 60, exactly 2.5 at 80 (not low): 58 h observed, none low
+add_phos("h05", 60, 3.2); add_phos("h05", 80, 2.5)
+# p07 (t0 10, window to 68) 2.0 at 12, then nothing in the window: 56 h low; the window ends before 72 h after
+#     the low draw, so whether it was rechecked is unknown
+add_phos("h07a", 12, 2.0)
+# p11 (t0 10, window to 68): 2.4 at t0 and 1.9 at 15 (already planted for 01): low at 0 h, rechecked at 15
+# Repletion during CRRT. p01 (CRRT 10-60, 3 started days): 30 + 8 mmol (planted for 02) -> 38 / 3.
+# p03 (CRRT 10-20, 1 day): 10 mmol at 15 counts; 5 mmol at 30 is after CRRT end but in the 02 window
+add_dose("h03", 15, "sodium_phosphate", "phosphate_repletion", "iv", 10.0, "mmol")
+add_dose("h03", 30, "sodium_phosphate", "phosphate_repletion", "iv", 5.0, "mmol")
+
 # Site CRRT fluids (config.dev.json): fluid A until 2025-01-02, fluid B (phosphate) from then, by t0's
 # local date. t0 at hour 10 is 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
 CRRT_FLUIDS = [
@@ -341,7 +358,8 @@ _STAGE2 = {
                 phos_repletion=True, phos_repletion_mmol=53.0, phos_repletion_mmol_iv=45.0,
                 phos_repletion_mmol_enteral=8.0, phos_repletion_before_t0=True, phos_repletion_mmol_before_t0=15.0,
                 enteral_nutrition=True, net_balance_before_t0_ml=-300.0, **_FLUID_A),
-    "p03": dict(crrt_modality="cvvhd", **_FLUID_A),
+    "p03": dict(crrt_modality="cvvhd", phos_repletion=True, phos_repletion_mmol=15.0, phos_repletion_mmol_iv=15.0,
+                **_FLUID_A),
     "p05": dict(crrt_modality="cvvhdf", tpn=True, **_FLUID_B),
     "p11": dict(crrt_modality="cvvh", **_FLUID_A),
     "p13": dict(crrt_modality="cvvh", **_FLUID_B),
@@ -492,6 +510,47 @@ EXPECTED = {
                       "p16": ("h16", 10, 20, 68, 400, 2, True),
                       "p17": ("h17", 10, 20, 68, 400, 2, True)},
     },
+}
+
+# 03 ground truth: (cohort_definition, patient_id) -> expected outcomes. Baseline = last plasma phosphate in
+# the 72 h before t0 (outliers blanked; p11's urine value and the draw at t0 do not count).
+_BASELINE = {"p01": 3.5, "p05": 3.0, "p07": 3.0, "p09": 3.0, "p10": 3.0, "p12": 3.0, "p13": 3.0, "p14": 3.0,
+             "p16": 3.0, "p17": 3.0}
+_UNMEASURED = dict(phosphate_measured_after_t0=False, n_phosphate_after_t0=0, phosphate_nadir=None, hypophos=None,
+                   severe_hypophos=None, hours_to_hypophos=None, hours_to_severe_hypophos=None,
+                   hours_phosphate_observed=0.0, hours_hypophosphatemic=None, no_recheck_after_low=None)
+_MEASURED = {
+    "p01": dict(n_phosphate_after_t0=3, phosphate_nadir=1.4, hypophos=True, severe_hypophos=True, hours_to_hypophos=20.0,
+                hours_to_severe_hypophos=95.0, hours_phosphate_observed=85.0, hours_hypophosphatemic=75.0,
+                no_recheck_after_low=True),
+    "p05": dict(n_phosphate_after_t0=2, phosphate_nadir=2.5, hypophos=False, severe_hypophos=False,
+                hours_phosphate_observed=58.0, hours_hypophosphatemic=0.0),
+    "p07": dict(n_phosphate_after_t0=1, phosphate_nadir=2.0, hypophos=True, severe_hypophos=False, hours_to_hypophos=2.0,
+                hours_phosphate_observed=56.0, hours_hypophosphatemic=56.0),
+    "p11": dict(n_phosphate_after_t0=2, phosphate_nadir=1.9, hypophos=True, severe_hypophos=False, hours_to_hypophos=0.0,
+                hours_phosphate_observed=58.0, hours_hypophosphatemic=58.0, no_recheck_after_low=False),
+}
+_REPLETION_DURING_CRRT = {"p01": 38.0, "p03": 10.0}
+
+
+def _outcomes(pid, cohort_row):
+    _, t0, crrt_end, window_end, *_ = cohort_row
+    rrt_days = max(1, -(-(crrt_end - t0) // 24))
+    mmol = _REPLETION_DURING_CRRT.get(pid, 0.0)
+    measured = {**_UNMEASURED, **({"phosphate_measured_after_t0": True, **_MEASURED[pid]} if pid in _MEASURED else {})}
+    return dict(phosphate_baseline=_BASELINE.get(pid), phosphate_window_hours=float(window_end - t0), **measured,
+                rrt_days=rrt_days, phos_repletion_mmol_during_crrt=mmol, phos_repletion_mmol_per_rrt_day=mmol / rrt_days)
+
+
+OUTCOMES = {(d, pid): _outcomes(pid, row) for d, rows in EXPECTED["cohort"].items() for pid, row in rows.items()}
+# ("primary", "p01") phosphate timeline: hours from t0 -> value (the 72 h lookback to the window end)
+TIMELINE_P01 = {-5.0: 3.5, 10.0: 3.0, 20.0: 2.2, 95.0: 1.4}
+OUTCOME_COUNTS = {
+    **{f"{d}.{k}": n for d in ("primary", "with_avvh") for k, n in {
+        "hypophos": 3, "severe_hypophos": 1, "no_recheck_after_low.true": 1,
+        "no_recheck_after_low.window_too_short": 1, "phos_repletion_during_crrt": 2}.items()},
+    "primary.patients": 12, "primary.phosphate_not_measured_after_t0": 8,
+    "with_avvh.patients": 13, "with_avvh.phosphate_not_measured_after_t0": 9,
 }
 
 

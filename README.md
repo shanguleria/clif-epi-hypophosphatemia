@@ -42,7 +42,9 @@ severity; respiratory):
 | `mcs` *(optional)* | `hospitalization_id`, `recorded_dttm`, `support_category` | `support_category = ecmo`. A site without this table gets ECMO as missing |
 | `respiratory_support` | `hospitalization_id`, `recorded_dttm`, `device_name`, `device_category`, `mode_name`, `mode_category`, `tracheostomy`, `fio2_set`, `lpm_set`, `peep_set`, `tidal_volume_set`, `resp_rate_set`, `resp_rate_obs`, `pressure_support_set`, `peak_inspiratory_pressure_set` | `device_category` ∈ {`imv`, `nippv`, `nasal_cannula`, `room_air`, `trach_collar`, `t_piece`}; `mode_category` ∈ {`acvc`, `simv`, `pressure_control`, `prvc`, `aprv`, `volume_support`, `ps_or_cpap`} |
 
-`03_outcomes` will add `airway`. This table grows as that step is written.
+`03_outcomes` reads `labs` (plasma `phosphate`, as in 01) and `medication_admin_intermittent`
+(`med_group = phosphate_repletion`, as in 02). Its respiratory stage will add `airway`; this table grows
+as that step is written.
 
 **Respiratory waterfall.** `code/resp_waterfall.py` is a DuckDB port of clifpy 0.4.9's
 `process_resp_support_waterfall` (forward fill only), because clifpy compares against CLIF 2.1 spellings
@@ -185,7 +187,7 @@ case. The test runs the pipeline on those fixtures and checks every result again
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
 | `02_covariates` | Python | Covariates at t0, one row per cohort row: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR and KDIGO stage before t0; IMV at t0 and the lowest P/F and S/F before t0. Also saves the respiratory waterfall (`resp_waterfall.parquet`) for 03 |
-| `03_outcomes` | Python | *Stub.* Hypophosphatemia, phosphate repletion, respiratory and hospital outcomes |
+| `03_outcomes` | Python | *In progress.* Writes the analytic dataset (`analytic.parquet`: cohort + covariates + outcomes, one row per `cohort_definition` and patient). Done: baseline phosphate; over the phosphate window, hypophosphatemia and severe hypophosphatemia (missing when no phosphate is drawn), hours to each, nadir, hours hypophosphatemic (each value held to the next draw, at most 72 h), a no-recheck-after-low flag, and phosphate repletion per CRRT day; a long `phosphate_timeline.parquet`. To come: respiratory and hospital outcomes |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 
 ## Project structure
@@ -210,7 +212,8 @@ clif-epi-hypophosphatemia/
 ├── tests/
 │   ├── test_all.py                runs every step's test, then checks every definition is used
 │   ├── test_01_cohort.py
-│   └── test_02_covariates.py
+│   ├── test_02_covariates.py
+│   └── test_03_outcomes.py
 ├── docs/                          planning notes and guides; local only, gitignored
 ├── references/                    literature PDFs; local only, gitignored
 └── output/
