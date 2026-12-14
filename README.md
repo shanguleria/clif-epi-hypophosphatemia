@@ -196,6 +196,10 @@ case. The test runs the pipeline on those fixtures and checks every result again
 .venv/bin/python tests/test_all.py                 # Windows: .venv\Scripts\python tests\test_all.py
 ```
 
+After a test run, `code/dev/describe_outputs.py` writes `docs/data_dictionary.md`. It covers every column
+of every patient-level table, with its type, synthetic example values and provenance. It also writes CSV
+copies of the synthetic tables to `docs/synthetic_outputs/`. It reads only `dev_data/output`.
+
 ## Pipeline steps
 
 | Step | Language | Description |
@@ -223,7 +227,9 @@ clif-epi-hypophosphatemia/
 │   ├── 02_covariates.py
 │   ├── 03_outcomes.py
 │   ├── 04_descriptive.R
-│   └── dev/make_synthetic.py      synthetic CLIF 3.0 fixtures
+│   └── dev/
+│       ├── make_synthetic.py      synthetic CLIF 3.0 fixtures
+│       └── describe_outputs.py    data dictionary of the synthetic outputs
 ├── tests/
 │   ├── test_all.py                runs every step's test, then checks every definition is used
 │   ├── test_01_cohort.py
