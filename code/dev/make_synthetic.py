@@ -203,6 +203,44 @@ add_infusion("h05", 40, "tpn", 80.0, "ml/hr"); add_input("h05", 60, "enteral_wat
 add_infusion("h13", 80, "insulin_regular", 900.0, "units/hr")
 # p15 phosphate dose out of range (blanked): no repletion
 add_dose("h15", 95, "sodium_phosphate", "phosphate_repletion", "iv", 150.0, "mmol")
+# Initial dose = median of the record doses in the first 3 h, else the first record's.
+# p15 (t0 100, CRRT end 110, weight 72) 360 mL/h charted first, then 1440: median of 360, 1440, 1440, 1440
+#     (hours 100-103) = 1440, so 20 mL/kg/h (the first record alone would give 5). Time-weighted over every
+#     window: (360 + 9 x 1440) / 10 h = 1332 mL/h, 18.5
+# p17 primary (t0 50, CRRT end 60, weight 65) no rate until hour 54, then 1300 mL/h: nothing in the first 3 h,
+#     so the first record's 20; 20 over every window
+for row in rrt:
+    if row["hospitalization_id"] == "h15":
+        row["pre_filter_replacement_fluid_rate"] = 360.0 if row["recorded_dttm"] == t(100) else 1440.0
+    if row["hospitalization_id"] == "h17" and row["mode_category"] == "cvvhdf" and row["recorded_dttm"] >= t(54):
+        row["dialysate_flow_rate"] = 1300.0
+# Exposures: any use in the 72 h before t0, and hours from t0 to the first use in the phosphate window (0 when
+# already running at t0). Planted above: p01 insulin infusion from 5 (before t0, running at t0), phosphate at 2
+# (before t0) and 40 (30 h), enteral nutrition at 20 (10 h); p03 phosphate at 15 (5 h); p05 TPN from 40
+# (before t0, running at t0).
+# p01 (t0 10, window to 108) hydrocortisone IV at 4 (before t0), dexamethasone enteral at 30 (20 h). Topical
+#     hydrocortisone (route), inhaled budesonide and fludrocortisone (not in the steroid list) do not count
+add_dose("h01", 4, "hydrocortisone", "steroid", "iv", 50.0, "mg")
+add_dose("h01", 30, "dexamethasone", "steroid", "enteral", 6.0, "mg")
+add_dose("h01", 15, "hydrocortisone", "steroid", "topical", 1.0, "mg")
+add_dose("h01", 16, "budesonide", "respiratory", "inhaled", 0.5, "mg")
+add_dose("h01", 12, "fludrocortisone", "steroid", "enteral", 0.1, "mg")
+# p05 (t0 50) continuous albuterol from 45, still running at t0: before t0, and from hour 0
+add_infusion("h05", 45, "albuterol", 10.0, "mg/hr")
+# p11 (t0 10, window to 68) prednisolone at 0 (before t0); albuterol not given at 15; levalbuterol at 20 (10 h)
+add_dose("h11", 0, "prednisolone", "steroid", "enteral", 40.0, "mg")
+add_dose("h11", 15, "albuterol", "respiratory", "inhaled", 2.5, "mg", action="not_administered")
+add_dose("h11", 20, "levalbuterol", "respiratory", "inhaled", 1.25, "mg")
+# p15 (t0 100, window to 158) methylprednisolone 80 h before t0 (outside the lookback) and after the window
+add_dose("h15", 20, "methylprednisolone", "steroid", "iv", 125.0, "mg")
+add_dose("h15", 200, "methylprednisolone", "steroid", "iv", 125.0, "mg")
+# Albumin: plasma, the last in the 72 h before t0 (t0 included). p01 3.0 at 0 and 2.5 at 8: 2.5; a urine albumin
+#     at 9 (mg/dl: blanked as the wrong unit) and 2.0 after t0 do not count. p05 3.4 and 3.2 both at t0 (50):
+#     the lower, 3.2. p15 2.8 at 20, outside the lookback: missing
+add_lab("h01", 0, "albumin", 3.0, unit="g/dl"); add_lab("h01", 8, "albumin", 2.5, unit="g/dl")
+add_lab("h01", 9, "albumin", 30.0, unit="mg/dl", specimen="urine"); add_lab("h01", 12, "albumin", 2.0, unit="g/dl")
+add_lab("h05", 50, "albumin", 3.4, unit="g/dl"); add_lab("h05", 50, "albumin", 3.2, unit="g/dl")
+add_lab("h15", 20, "albumin", 2.8, unit="g/dl")
 
 # 02 stage 3. Window = the 24 h before t0 (p01: hours -14 to 10, all of p01's admission before t0).
 # p01 MAP 70, 55, a 300 outlier (blanked) and 40 after t0: lowest 55
@@ -333,28 +371,28 @@ def set_discharge(hid, category):
 
 
 # p01 (t0 10) IMV at 5, extubated at 20, reintubated at 40 (inside 48 h: not a success), extubated at 60 for
-#     good. VFD day 0 = 5; 15 + 20 = 35 h on IMV. Competing risk: extubated at 60 (50 h after t0)
+#     good. Intubated 5 h before t0; 10 + 20 = 30 h on IMV after t0. Competing risk: extubated at 60 (50 h after t0)
 add_resp("h01", 5, "imv", "vent a"); add_resp("h01", 20, "nasal_cannula", "nc")
 add_resp("h01", 40, "imv", "vent a"); add_resp("h01", 60, "nasal_cannula", "nc")
-# p03 (t0 10, ICU from 2) intubated at 1, before ICU arrival: day 0 = 1. Trach at 198 (airway) or 200
-#     (respiratory_support), trach collar at 250. Competing risk: trach first. VFD: 249 h on IMV
+# p03 (t0 10, ICU from 2) intubated at 1, before ICU arrival, 9 h before t0. Trach at 198 (airway) or 200
+#     (respiratory_support), trach collar at 250. Competing risk: trach first. VFD: 240 h on IMV after t0
 add_resp("h03", 1, "imv", "vent a"); add_resp("h03", 200, "imv", "vent a", tracheostomy=1)
 add_resp("h03", 250, "trach_collar", tracheostomy=1)
 add_airway("h03", 1, "ett"); add_airway("h03", 198, "trach")
 # p05 (t0 50) nasal cannula after t0, new IMV at 80 still on at the last row (120), discharged alive to an
-#     LTACH: VFD 0. Not on IMV at t0, so not in the competing-risk set
+#     LTACH. Not on IMV at t0, so in neither the VFD nor the competing-risk set
 add_resp("h05", 51, "nasal_cannula", "nc"); add_resp("h05", 80, "imv", "vent a"); add_resp("h05", 120, "imv", "vent a")
 set_discharge("h05", "ltach")
 # p10 (t0 105) trach at 84 (airway) or 85 (respiratory_support, planted for 02): after the cut-off, before t0.
-#     IMV 85-90: VFD day 0 = 85, 5 h on IMV
+#     IMV 85-90, off IMV before t0: not in the VFD set
 add_airway("h10", 60, "ett"); add_airway("h10", 84, "trach")
 # p12 (t0 70) IMV from 50 to the end of its respiratory data, discharged home at 400: censored, VFD 0
-# p13 (t0 70) IMV 50-56, liberated to T-piece before t0: VFD day 0 = 50, 6 h on IMV
+# p13 (t0 70) IMV 50-56, liberated to T-piece before t0: not in the VFD set
 # p14 (t0 80, ICU from 70) IMV at 75, extubated at 380, died at 400 (inside 48 h): not a success; VFD 0
 add_resp("h14", 75, "imv", "vent a"); add_resp("h14", 380, "nasal_cannula", "nc"); set_discharge("h14", "expired")
 # p15 (t0 100) IMV at 90, extubated at 370, discharged home at 400 (inside 48 h, alive): a success at 370
 add_resp("h15", 90, "imv", "vent a"); add_resp("h15", 370, "nasal_cannula", "nc")
-# p16 (with_avvh, t0 10) IMV at 100, 90 h after t0: new IMV, but too late for the VFD cohort
+# p16 (with_avvh, t0 10) IMV at 100, 90 h after t0: new IMV, not in the VFD set
 add_resp("h16", 100, "imv", "vent a"); add_resp("h16", 120, "nasal_cannula", "nc")
 # p17 trach before admission (airway) / trach collar with a trach at hour 1: trach on admission, excluded from
 #     VFD and competing risk. IMV at 40: on IMV at primary t0 (50); new IMV after with_avvh t0 (10)
@@ -370,12 +408,9 @@ set_discharge("h09", "hospice"); add_vital("h09", 390, "heart_rate", 80.0); add_
 add_vital("h14", 401, "heart_rate", 0.0)
 set_discharge("h16", "expired")
 
-# Site CRRT fluids (config.dev.json): fluid A until 2025-01-02, fluid B (phosphate) from then, by t0's
-# local date. t0 at hour 10 is 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
-CRRT_FLUIDS = [
-    {"name": "Fluid A", "contains_phosphate": False, "start_date": "2024-01-01", "end_date": "2025-01-02"},
-    {"name": "Fluid B", "contains_phosphate": True, "start_date": "2025-01-02", "end_date": None},
-]
+# Site CRRT fluid with phosphate (config.dev.json) from 2025-01-02, by t0's local date. t0 at hour 10 is
+# 2025-01-01 in US/Central; hour 50 and later are 2025-01-02 or later.
+CRRT_FLUID_PHOSPHATE_PERIODS = [{"start_date": "2025-01-02", "end_date": None}]
 
 _NONE = dict(weight_kg=None, weight_source=None, height_cm=None, bmi=None, esrd=None, charlson_index=None)
 _DEFAULT = dict(sex_category="male", race_category="white", ethnicity_category="non_hispanic")
@@ -397,38 +432,51 @@ COVARIATES = {
     ("primary", "p17"): dict(**_P17, weight_kg=65.0, weight_source="before_t0", bmi=65 / 1.8 ** 2),
     ("with_avvh", "p17"): dict(**_P17, weight_kg=60.0, weight_source="first_recorded", bmi=60 / 1.8 ** 2),
 }
-_STAGE2_NONE = dict(crrt_dose_initial=None, crrt_dose_24h=None, crrt_dose_48h=None, crrt_dose_72h=None,
-                    tpn=False, insulin_infusion=False, insulin_intermittent=False, insulin_units=0,
+_EXPOSURES_NONE = {**{f"{x}_before_t0": False for x in ("tpn", "insulin", "enteral_nutrition", "phos_repletion",
+                                                         "steroids", "albuterol")},
+                   **{f"{x}_hours_to_start": None for x in ("tpn", "insulin", "enteral_nutrition", "phos_repletion",
+                                                            "steroids", "albuterol")},
+                   "steroids": False, "albuterol": False}
+_STAGE2_NONE = dict(crrt_dose_initial=None, crrt_dose_initial_source=None, crrt_dose_24h=None, crrt_dose_48h=None,
+                    crrt_dose_72h=None, tpn=False, insulin_infusion=False, insulin_intermittent=False, insulin_units=0,
                     phos_repletion=False, phos_repletion_mmol=0, phos_repletion_mmol_iv=0,
-                    phos_repletion_mmol_enteral=0, phos_repletion_before_t0=False, phos_repletion_mmol_before_t0=0,
-                    enteral_nutrition=False, net_balance_before_t0_ml=None)
-_FLUID_A = dict(crrt_fluid="Fluid A", crrt_fluid_contains_phosphate=False)
-_FLUID_B = dict(crrt_fluid="Fluid B", crrt_fluid_contains_phosphate=True)
+                    phos_repletion_mmol_enteral=0, phos_repletion_mmol_before_t0=0,
+                    enteral_nutrition=False, net_balance_before_t0_ml=None, **_EXPOSURES_NONE)
+_FLUID_A = dict(crrt_fluid_contains_phosphate=False)
+_FLUID_B = dict(crrt_fluid_contains_phosphate=True)
 _STAGE2 = {
-    "p01": dict(crrt_modality="cvvhdf", crrt_dose_initial=25.0, crrt_dose_24h=25.0, crrt_dose_48h=31.25,
-                crrt_dose_72h=31.5, insulin_infusion=True, insulin_intermittent=True, insulin_units=90.0,
+    "p01": dict(crrt_modality="cvvhdf", crrt_dose_initial=25.0, crrt_dose_initial_source="initial_window",
+                crrt_dose_24h=25.0, crrt_dose_48h=31.25, crrt_dose_72h=31.5, insulin_infusion=True,
+                insulin_intermittent=True, insulin_units=90.0, insulin_before_t0=True, insulin_hours_to_start=0.0,
                 phos_repletion=True, phos_repletion_mmol=53.0, phos_repletion_mmol_iv=45.0,
                 phos_repletion_mmol_enteral=8.0, phos_repletion_before_t0=True, phos_repletion_mmol_before_t0=15.0,
-                enteral_nutrition=True, net_balance_before_t0_ml=-300.0, **_FLUID_A),
+                phos_repletion_hours_to_start=30.0, enteral_nutrition=True, enteral_nutrition_hours_to_start=10.0,
+                steroids_before_t0=True, steroids_hours_to_start=20.0, steroids=True,
+                net_balance_before_t0_ml=-300.0, **_FLUID_A),
     "p03": dict(crrt_modality="cvvhd", phos_repletion=True, phos_repletion_mmol=15.0, phos_repletion_mmol_iv=15.0,
+                phos_repletion_hours_to_start=5.0, **_FLUID_A),
+    "p05": dict(crrt_modality="cvvhdf", tpn=True, tpn_before_t0=True, tpn_hours_to_start=0.0,
+                albuterol_before_t0=True, albuterol_hours_to_start=0.0, albuterol=True, **_FLUID_B),
+    "p11": dict(crrt_modality="cvvh", steroids_before_t0=True, albuterol_hours_to_start=10.0, albuterol=True,
                 **_FLUID_A),
-    "p05": dict(crrt_modality="cvvhdf", tpn=True, **_FLUID_B),
-    "p11": dict(crrt_modality="cvvh", **_FLUID_A),
     "p13": dict(crrt_modality="cvvh", **_FLUID_B),
-    "p15": dict(crrt_modality="cvvh", **_FLUID_B),
+    "p15": dict(crrt_modality="cvvh", crrt_dose_initial=20.0, crrt_dose_initial_source="initial_window",
+                crrt_dose_24h=18.5, crrt_dose_48h=18.5, crrt_dose_72h=18.5, **_FLUID_B),
 }
 for (_d, _pid), _v in COVARIATES.items():
     _v.update({**_STAGE2_NONE, **_STAGE2.get(_pid, {})})
-COVARIATES[("primary", "p17")].update(crrt_modality="cvvhdf", **_FLUID_B)
+COVARIATES[("primary", "p17")].update(crrt_modality="cvvhdf", crrt_dose_initial=20.0,
+                                      crrt_dose_initial_source="first_record", crrt_dose_24h=20.0, crrt_dose_48h=20.0,
+                                      crrt_dose_72h=20.0, **_FLUID_B)
 COVARIATES[("with_avvh", "p17")].update(crrt_modality="avvh", **_FLUID_A)
 _STAGE3_NONE = dict(map_min=None, nee_max=0, ecmo=False, bilirubin_total=None, bilirubin_total_source=None, inr=None,
-                    inr_source=None, creatinine_baseline=None, creatinine_peak=None, kdigo_stage=None)
+                    inr_source=None, albumin=None, creatinine_baseline=None, creatinine_peak=None, kdigo_stage=None)
 _STAGE3 = {
     "p01": dict(map_min=55.0, nee_max=0.4, ecmo=True, bilirubin_total=2.5, bilirubin_total_source="window", inr=1.4,
-                inr_source="window", creatinine_baseline=2.0, creatinine_peak=5.0),
+                inr_source="window", albumin=2.5, creatinine_baseline=2.0, creatinine_peak=5.0),
     "p03": dict(nee_max=None, creatinine_baseline=3.0, creatinine_peak=4.2, kdigo_stage=3),
-    "p05": dict(nee_max=0.1, bilirubin_total=2.2, bilirubin_total_source="fallback", creatinine_baseline=1.0,
-                creatinine_peak=2.1, kdigo_stage=2),
+    "p05": dict(nee_max=0.1, bilirubin_total=2.2, bilirubin_total_source="fallback", albumin=3.2,
+                creatinine_baseline=1.0, creatinine_peak=2.1, kdigo_stage=2),
     "p11": dict(creatinine_baseline=4.5, creatinine_peak=4.5, kdigo_stage=0),
     "p13": dict(nee_max=None, creatinine_baseline=1.0, creatinine_peak=1.35, kdigo_stage=1),
     "p15": dict(nee_max=None, bilirubin_total=3.0, bilirubin_total_source="fallback", inr=1.5, inr_source="window"),
@@ -501,6 +549,12 @@ COVARIATE_COUNTS = {
     "outliers.medication_admin_continuous.norepinephrine.wrong_unit": 1,
     "outliers.labs.bilirubin_total.out_of_range": 1,
     "outliers.labs.creatinine.out_of_range": 1,
+    "outliers.labs.albumin.wrong_unit": 1,
+    "primary.crrt_dose_initial_source.first_record": 1,
+    "with_avvh.crrt_dose_initial_source.first_record": 0,
+    **{f"{d}.{k}": n for d in ("primary", "with_avvh") for k, n in {
+        "tpn_before_t0": 1, "steroids_before_t0": 2, "steroids_after_t0": 1, "albuterol_before_t0": 1,
+        "albuterol_after_t0": 2, "phos_repletion_after_t0": 2}.items()},
     "outliers.respiratory_support.fio2_set.rescaled": 1,
     "outliers.respiratory_support.fio2_set.out_of_range": 0,
     **{f"{d}.{k}": n for d in ("primary", "with_avvh") for k, n in {
@@ -572,18 +626,21 @@ EXPECTED = {
 _BASELINE = {"p01": 3.5, "p05": 3.0, "p07": 3.0, "p09": 3.0, "p10": 3.0, "p12": 3.0, "p13": 3.0, "p14": 3.0,
              "p16": 3.0, "p17": 3.0}
 _UNMEASURED = dict(phosphate_measured_after_t0=False, n_phosphate_after_t0=0, phosphate_nadir=None, hypophos=None,
-                   severe_hypophos=None, hours_to_hypophos=None, hours_to_severe_hypophos=None,
-                   hours_phosphate_observed=0.0, hours_hypophosphatemic=None, no_recheck_after_low=None)
+                   severe_hypophos=None, hours_to_hypophos=None, hours_to_severe_hypophos=None, days_hypophos=None,
+                   days_severe_hypophos=None, hours_phosphate_observed=0.0, hours_hypophosphatemic=None,
+                   no_recheck_after_low=None)
+# Days = 24 h blocks from t0 with a low draw. p01: lows at 20 and 30 (block 0) and 105 (block 3, severe)
 _MEASURED = {
     "p01": dict(n_phosphate_after_t0=3, phosphate_nadir=1.4, hypophos=True, severe_hypophos=True, hours_to_hypophos=20.0,
-                hours_to_severe_hypophos=95.0, hours_phosphate_observed=85.0, hours_hypophosphatemic=75.0,
-                no_recheck_after_low=True),
-    "p05": dict(n_phosphate_after_t0=2, phosphate_nadir=2.5, hypophos=False, severe_hypophos=False,
-                hours_phosphate_observed=58.0, hours_hypophosphatemic=0.0),
+                hours_to_severe_hypophos=95.0, days_hypophos=2, days_severe_hypophos=1, hours_phosphate_observed=85.0,
+                hours_hypophosphatemic=75.0, no_recheck_after_low=True),
+    "p05": dict(n_phosphate_after_t0=2, phosphate_nadir=2.5, hypophos=False, severe_hypophos=False, days_hypophos=0,
+                days_severe_hypophos=0, hours_phosphate_observed=58.0, hours_hypophosphatemic=0.0),
     "p07": dict(n_phosphate_after_t0=1, phosphate_nadir=2.0, hypophos=True, severe_hypophos=False, hours_to_hypophos=2.0,
-                hours_phosphate_observed=56.0, hours_hypophosphatemic=56.0),
+                days_hypophos=1, days_severe_hypophos=0, hours_phosphate_observed=56.0, hours_hypophosphatemic=56.0),
     "p11": dict(n_phosphate_after_t0=2, phosphate_nadir=1.9, hypophos=True, severe_hypophos=False, hours_to_hypophos=0.0,
-                hours_phosphate_observed=58.0, hours_hypophosphatemic=58.0, no_recheck_after_low=False),
+                days_hypophos=1, days_severe_hypophos=0, hours_phosphate_observed=58.0, hours_hypophosphatemic=58.0,
+                no_recheck_after_low=False),
 }
 _REPLETION_DURING_CRRT = {"p01": 38.0, "p03": 10.0}
 
@@ -593,51 +650,54 @@ def _outcomes(pid, cohort_row):
     rrt_days = max(1, -(-(crrt_end - t0) // 24))
     mmol = _REPLETION_DURING_CRRT.get(pid, 0.0)
     measured = {**_UNMEASURED, **({"phosphate_measured_after_t0": True, **_MEASURED[pid]} if pid in _MEASURED else {})}
-    return dict(phosphate_baseline=_BASELINE.get(pid), phosphate_window_hours=float(window_end - t0), **measured,
+    return dict(phosphate_baseline=_BASELINE.get(pid), phosphate_window_hours=float(window_end - t0),
+                phosphate_window_days=max(1, -(-(window_end - t0) // 24)), **measured,
                 rrt_days=rrt_days, phos_repletion_mmol_during_crrt=mmol, phos_repletion_mmol_per_rrt_day=mmol / rrt_days)
 
 
 OUTCOMES = {(d, pid): _outcomes(pid, row) for d, rows in EXPECTED["cohort"].items() for pid, row in rows.items()}
 
-# Stage 2. Hours are from t0. new_imv_after_t0 is missing for patients on IMV at t0.
+# Stage 2. Hours are from t0. new_imv_after_t0 is missing for patients on IMV at t0. VFD and competing risk:
+# on IMV at t0, no trach on admission; VFD counts IMV hours from t0 to t0 + 28 d. Intubation = start of the IMV
+# episode in progress at t0. p01 IMV 10-20 and 40-60 after t0: 30 h; p03 10-250 (liberated to trach collar):
+# 240 h; p07 10-12: 2 h; p15 100-370: 270 h; p12 discharged on IMV and p14 died: 0. p05 (new IMV after t0), p10
+# and p13 (off IMV before t0) are not in the VFD cohort.
 _RESP_NONE = dict(trach_source="airway", new_imv_after_t0=False, hours_to_new_imv=None, trach_on_admission=False,
-                  trach_before_t0=False, hours_to_trach=None, vfd_eligible=False, vfd_day0_hours_from_t0=None,
-                  vfd28=None, cr_eligible=False, cr_event=None, cr_hours=None, imv_hours_before_t0=None)
+                  trach_before_t0=False, hours_to_trach=None, vfd_eligible=False, intubation_hours_from_t0=None,
+                  vfd28=None, cr_eligible=False, cr_event=None, cr_hours=None)
 
 
-def _vfd(day0, imv_hours):
-    return dict(vfd_eligible=True, vfd_day0_hours_from_t0=day0, vfd28=28 - imv_hours / 24 if imv_hours is not None else 0)
+def _vfd(imv_hours):
+    return dict(vfd_eligible=True, vfd28=28 - imv_hours / 24 if imv_hours is not None else 0)
 
 
-def _cr(event, hours, imv_before):
-    return dict(new_imv_after_t0=None, cr_eligible=True, cr_event=event, cr_hours=hours, imv_hours_before_t0=imv_before)
+def _cr(event, hours, intubation):
+    return dict(new_imv_after_t0=None, cr_eligible=True, cr_event=event, cr_hours=hours,
+                intubation_hours_from_t0=intubation)
 
 
 _RESP = {
-    "p01": {**_vfd(-5.0, 35), **_cr("extubated", 50.0, 5.0)},
-    "p03": {**_vfd(-9.0, 249), **_cr("trach", 188.0, 9.0), "hours_to_trach": 188.0},
-    "p05": {**_vfd(30.0, None), "new_imv_after_t0": True, "hours_to_new_imv": 30.0},
-    "p07": {**_vfd(-8.0, 10), **_cr("extubated", 2.0, 8.0)},
-    "p10": {**_vfd(-20.0, 5), "trach_before_t0": True, "hours_to_trach": -21.0},
-    "p12": {**_vfd(-20.0, None), **_cr("censored", 330.0, 20.0)},
-    "p13": _vfd(-20.0, 6),
-    "p14": {**_vfd(-5.0, None), **_cr("died", 320.0, 5.0)},
-    "p15": {**_vfd(-10.0, 280), **_cr("extubated", 270.0, 10.0)},
+    "p01": {**_vfd(30), **_cr("extubated", 50.0, -5.0)},
+    "p03": {**_vfd(240), **_cr("trach", 188.0, -9.0), "hours_to_trach": 188.0},
+    "p05": {"new_imv_after_t0": True, "hours_to_new_imv": 30.0},
+    "p07": {**_vfd(2), **_cr("extubated", 2.0, -8.0)},
+    "p10": {"trach_before_t0": True, "hours_to_trach": -21.0},
+    "p12": {**_vfd(None), **_cr("censored", 330.0, -20.0)},
+    "p14": {**_vfd(None), **_cr("died", 320.0, -5.0)},
+    "p15": {**_vfd(270), **_cr("extubated", 270.0, -10.0)},
 }
 for (_d, _pid), _v in OUTCOMES.items():
     _v.update({**_RESP_NONE, **_RESP.get(_pid, {})})
-OUTCOMES[("primary", "p17")].update(trach_on_admission=True, new_imv_after_t0=None)
+OUTCOMES[("primary", "p17")].update(trach_on_admission=True, new_imv_after_t0=None, intubation_hours_from_t0=-10.0)
 OUTCOMES[("with_avvh", "p17")].update(trach_on_admission=True, new_imv_after_t0=True, hours_to_new_imv=30.0)
 OUTCOMES[("with_avvh", "p16")].update(new_imv_after_t0=True, hours_to_new_imv=90.0)
-# First successful extubation: (hours from VFD day 0, hours from t0). p01 counts its second extubation (the
-# first was followed by reintubation); p03 is liberated to trach collar after the trach that was its competing
-# event; p10 and p13 are extubated before t0; p14 died within 48 h; p16 is extubated after t0 but is outside
-# the VFD cohort; p05, p12 and p17 are still on IMV at the end of their respiratory data.
-_EXTUBATION = {"p01": (55.0, 50.0), "p03": (249.0, 240.0), "p07": (10.0, 2.0), "p10": (5.0, None),
-               "p13": (6.0, None), "p15": (280.0, 270.0), "p16": (None, 110.0)}
+# First successful extubation after t0, within follow-up. p01 counts its second extubation (the first was
+# followed by reintubation); p03 is liberated to trach collar after the trach that was its competing event;
+# p10 and p13 are extubated before t0; p14 died within 48 h; p05, p12 and p17 are still on IMV at the end of
+# their respiratory data.
+_EXTUBATION = {"p01": 50.0, "p03": 240.0, "p07": 2.0, "p15": 270.0, "p16": 110.0}
 for (_d, _pid), _v in OUTCOMES.items():
-    _from_day0, _after_t0 = _EXTUBATION.get(_pid, (None, None))
-    _v.update(hours_to_extubation_from_vfd_day0=_from_day0, hours_to_extubation_after_t0=_after_t0)
+    _v.update(hours_to_extubation_after_t0=_EXTUBATION.get(_pid))
 # Stage 3. Hours from t0; length of stay in days. ICU stays end at 300 except p10 (120); discharge is at 400
 # except p01 (1000); admission at 0.
 _DEATHS = {"p09": dict(death_hours_from_t0=390.0, death_last_vital_hours_from_t0=385.0, death_time_gap_hours=5.0),
@@ -665,7 +725,7 @@ OUTCOME_COUNTS = {
     "primary.patients": 12, "primary.phosphate_not_measured_after_t0": 8,
     "with_avvh.patients": 13, "with_avvh.phosphate_not_measured_after_t0": 9,
     **{f"{d}.{k}": n for d in ("primary", "with_avvh") for k, n in {
-        "trach_on_admission": 1, "trach_before_t0": 1, "vfd_eligible": 9, "cr_eligible": 6,
+        "trach_on_admission": 1, "trach_before_t0": 1, "vfd_eligible": 6, "cr_eligible": 6,
         "cr_event.extubated": 3, "cr_event.died": 1, "cr_event.trach": 1, "cr_event.censored": 1}.items()},
     "primary.new_imv_after_t0": 1, "with_avvh.new_imv_after_t0": 3,
     "primary.trach_source.airway": 12, "with_avvh.trach_source.airway": 13,
@@ -690,7 +750,7 @@ def main():
     (DEV / "config.dev.json").write_text(json.dumps({
         "site": "SYNTHETIC", "data_directory": str(data), "filetype": "parquet", "timezone": "US/Central",
         "clif_version": "3.0.0", "small_cell_threshold": 11, "redact_site_names": [], "output_root": "output",
-        "crrt_fluids": CRRT_FLUIDS,
+        "crrt_fluid_phosphate_periods": CRRT_FLUID_PHOSPHATE_PERIODS,
     }, indent=2) + "\n")
     print(f"wrote synthetic CLIF 3.0 tables to {data}")
 

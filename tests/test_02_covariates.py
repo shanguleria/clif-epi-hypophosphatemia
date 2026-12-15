@@ -153,13 +153,17 @@ check("clifpy: same values on every row", not diffs, diffs[:5])
 no_mcs = ROOT / "dev_data" / "no_mcs"
 shutil.rmtree(no_mcs, ignore_errors=True)
 shutil.copytree(ROOT / "dev_data" / "clif", no_mcs / "clif", ignore=shutil.ignore_patterns("clif_mcs.*"))
+# The same run has no crrt_fluid_phosphate_periods: crrt_fluid_contains_phosphate is missing, not false.
 cfg = {**json.loads(DEV_CFG.read_text()), "data_directory": str(no_mcs / "clif"), "output_root": "output"}
+cfg.pop("crrt_fluid_phosphate_periods")
 (no_mcs / "config.json").write_text(json.dumps(cfg))
 for script in ("01_cohort.py", "02_covariates.py"):
     r = run_step(script, no_mcs / "config.json")
     check(f"without mcs: {script} exits 0", r.returncode == 0, r.stderr[-2000:])
-ecmo = con.execute(f"SELECT count(*), count(ecmo) FROM read_parquet('{no_mcs / 'output/intermediate_phi/02_covariates/covariates.parquet'}')").fetchone()
+ecmo = con.execute(f"SELECT count(*), count(ecmo), count(crrt_fluid_contains_phosphate) FROM read_parquet('{no_mcs / 'output/intermediate_phi/02_covariates/covariates.parquet'}')").fetchone()
 check("without mcs: ecmo missing for every patient", ecmo[0] > 0 and ecmo[1] == 0, ecmo)
+check("without phosphate fluid periods: crrt_fluid_contains_phosphate missing for every patient",
+      ecmo[0] > 0 and ecmo[2] == 0, ecmo)
 log = (no_mcs / "output/final_no_phi/logs/02_covariates.log").read_text()
 check("without mcs: log says the table was not provided", "table mcs: not provided" in log)
 

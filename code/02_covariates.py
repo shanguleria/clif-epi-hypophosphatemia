@@ -11,36 +11,42 @@ Stage 1: demographics, body size and comorbidity.
 Stage 2: CRRT, medications and fluids. "Phosphate window" = t0 to phosphate_window_end.
    crrt_definition       qualifying modes per cohort definition, as in 01
    crrt_rates            index-episode CRRT records with their dose rate and how long it holds
-6. crrt_dose             modality; initial dose; time-weighted dose over each window, mL/kg/h
-   infusion              continuous TPN, insulin and vasopressor rates and how long each holds
+6. crrt_dose             modality; initial dose (median over the first hours, else the first record);
+                         time-weighted dose over each window, mL/kg/h
+   infusion              continuous TPN, insulin, albuterol and vasopressor rates and how long each holds
 7. medications           TPN, insulin infusion, intermittent insulin and total insulin units, phosphate window
-8. phosphate_repletion   any, mmol, mmol by route: lookback before t0 to the phosphate window end; and before t0 alone
+8. phosphate_repletion   any, mmol, mmol by route: lookback before t0 to the phosphate window end; mmol before t0
 9. enteral_nutrition     any enteral nutrition in the phosphate window
-10. crrt_fluid_at_t0     the site's CRRT fluid in use on t0's date, and whether it contains phosphate
-11. daily_fluids         input, output and net per 24 h block from t0 (saved as its own file)
-12. fluid_balance        net balance over the blocks before t0
+   exposure_use          each use of TPN, insulin, enteral nutrition, phosphate repletion, systemic steroids
+                         and albuterol: an infusion interval or a point in time
+10. exposures            for each: any use in the lookback before t0, hours from t0 to the first use in the
+                         phosphate window; steroid and albuterol flags for the phosphate window
+11. crrt_fluid_at_t0     whether the site's CRRT fluid contained phosphate on t0's date (site config)
+12. daily_fluids         input, output and net per day block from t0 (saved as its own file)
+13. fluid_balance        net balance over the blocks before t0
 
-Stage 3: severity. "Window" = the 24 h before t0.
-13. map_before_t0        lowest MAP in the window
+Stage 3: severity. "Window" = the severity window before t0.
+14. map_before_t0        lowest MAP in the window
     nee_drug, dose_unit_conversion   Goradia weights and unit conversions from definitions.yaml
     vasopressor_rates    each vasopressor rate held in the window, as norepinephrine equivalents (NEE)
-14. vasopressors         highest total NEE in the window; 0 with no vasopressor, missing if a dose is unknown
-15. ecmo                 any ECMO record in the window; missing if the site has no mcs table
-    severity_labs_long   bilirubin and INR: highest in the window, else the last in the 72 h lookback
-16. severity_labs        the same, one column per lab, with where each value came from
+15. vasopressors         highest total NEE in the window; 0 with no vasopressor, missing if a dose is unknown
+16. ecmo                 any ECMO record in the window; missing if the site has no mcs table
+    severity_labs_long   bilirubin and INR: highest in the window, else the last in the fallback lookback
+17. severity_labs        the same, one column per lab, with where each value came from
+18. albumin              last plasma albumin in the lookback before t0
     creatinine_before_t0 plasma creatinine from admission to t0
-17. kdigo                lowest and highest creatinine before t0 and the KDIGO stage they give
+19. kdigo                lowest and highest creatinine before t0 and the KDIGO stage they give
 
 Stage 4: respiratory, over the same window.
     resp_waterfall       the respiratory-support waterfall (code/resp_waterfall.py; saved as its own file)
     resp_last_before_t0  the last waterfall row at or before t0
-18. imv_at_t0            IMV in effect at t0; false with no respiratory support charted before t0
+20. imv_at_t0            IMV in effect at t0; false with no respiratory support charted before t0
     oxygenation_measured PaO2 and SpO2 in the window
     oxygenation_pairs    each paired with the FiO2 of the latest waterfall row in the lookback; S/F only at
                          SpO2 up to the cut-off
-19. oxygenation          lowest P/F and S/F, with where each one's FiO2 came from
+21. oxygenation          lowest P/F and S/F, with where each one's FiO2 came from
 
-20. covariates           1, 2, 4, 6–10, 12–19 joined on (cohort_definition, patient_id)
+22. covariates           1, 2, 4, 6–11, 13–21 joined on (cohort_definition, patient_id)
 """
 from datetime import timedelta
 
@@ -165,6 +171,7 @@ step.table("comorbidity", """
 dose = covariates["crrt_dose"]
 meds = covariates["medications"]
 repletion = covariates["phosphate_repletion"]
+exposure_lookback = covariates["exposure_lookback_before_t0_hours"]
 fluids = covariates["daily_fluids"]
 
 step.lookup("crrt_definition", {"cohort_definition": "VARCHAR", "mode_category": "VARCHAR"},
@@ -216,25 +223,39 @@ step.table("crrt_dose", f"""
         WHERE dose_rate_ml_hr IS NOT NULL
         QUALIFY row_number() OVER (PARTITION BY cohort_definition, patient_id
                                    ORDER BY recorded_dttm, dose_rate_ml_hr) = 1
+    ), initial_window AS (
+        SELECT r.cohort_definition, r.patient_id, median(r.dose_rate_ml_hr) AS dose_rate_ml_hr
+        FROM crrt_rates r
+        JOIN cohort c USING (cohort_definition, patient_id)
+        WHERE r.dose_rate_ml_hr IS NOT NULL AND r.recorded_dttm <= c.t0 + to_hours({int(dose["initial_window_hours"])})
+        GROUP BY r.cohort_definition, r.patient_id
     )
     SELECT c.cohort_definition, c.patient_id, m.crrt_modality,
-           f.dose_rate_ml_hr / s.weight_kg AS crrt_dose_initial,
+           coalesce(i.dose_rate_ml_hr, f.dose_rate_ml_hr) / s.weight_kg AS crrt_dose_initial,
+           CASE WHEN s.weight_kg IS NULL THEN NULL
+                WHEN i.dose_rate_ml_hr IS NOT NULL THEN 'initial_window'
+                WHEN f.dose_rate_ml_hr IS NOT NULL THEN 'first_record' END AS crrt_dose_initial_source,
            {window_columns}
     FROM cohort c
     JOIN body_size s USING (cohort_definition, patient_id)
     LEFT JOIN first_record m USING (cohort_definition, patient_id)
     LEFT JOIN first_rate f USING (cohort_definition, patient_id)
+    LEFT JOIN initial_window i USING (cohort_definition, patient_id)
     LEFT JOIN by_window w USING (cohort_definition, patient_id)
-    GROUP BY c.cohort_definition, c.patient_id, m.crrt_modality, f.dose_rate_ml_hr, s.weight_kg
+    GROUP BY c.cohort_definition, c.patient_id, m.crrt_modality, f.dose_rate_ml_hr, i.dose_rate_ml_hr, s.weight_kg
 """)
 
 step.lookup("infusion_med", {"med_category": "VARCHAR", "kind": "VARCHAR"},
             [(m, "tpn") for m in meds["tpn_categories"]]
             + [(m, "insulin") for m in meds["insulin_infusion_categories"]]
+            + [(m, "albuterol") for m in meds["albuterol_infusion_categories"]]
             + [(m, "vasoactive") for m in covariates["severity"]["norepinephrine_equivalents"]])
 step.lookup("intermittent_med", {"med_category": "VARCHAR", "kind": "VARCHAR"},
             [(m, "tpn") for m in meds["tpn_categories"]]
-            + [(m, "insulin") for m in meds["insulin_intermittent_categories"]])
+            + [(m, "insulin") for m in meds["insulin_intermittent_categories"]]
+            + [(m, "steroids") for m in meds["steroid_categories"]]
+            + [(m, "albuterol") for m in meds["albuterol_intermittent_categories"]])
+step.lookup("steroid_route", {"route": "VARCHAR"}, [(r,) for r in meds["steroid_routes"]])
 
 # A not-administered row (e.g. stopped) sets the rate to 0 until the next row.
 step.table("infusion", """
@@ -310,11 +331,10 @@ step.table("phosphate_repletion", """
            coalesce(t.mmol, 0) AS phos_repletion_mmol,
            coalesce(t.mmol_iv, 0) AS phos_repletion_mmol_iv,
            coalesce(t.mmol_enteral, 0) AS phos_repletion_mmol_enteral,
-           coalesce(t.mmol_before_t0, 0) > 0 AS phos_repletion_before_t0,
            coalesce(t.mmol_before_t0, 0) AS phos_repletion_mmol_before_t0
     FROM cohort c
     LEFT JOIN totals t USING (cohort_definition, patient_id)
-""", lookback=timedelta(hours=repletion["lookback_before_t0_hours"]), group=repletion["med_group"],
+""", lookback=timedelta(hours=exposure_lookback), group=repletion["med_group"],
      given=meds["administered_action_group"], iv=repletion["route_iv"], enteral=repletion["route_enteral"])
 
 step.lookup("enteral_category", {"input_category": "VARCHAR"},
@@ -330,31 +350,80 @@ step.table("enteral_nutrition", """
     FROM cohort c
 """)
 
-step.lookup("crrt_fluid", {"fluid": "VARCHAR", "contains_phosphate": "BOOLEAN",
-                           "start_date": "VARCHAR", "end_date": "VARCHAR"},
-            [(f["name"], f["contains_phosphate"], f["start_date"], f.get("end_date"))
-             for f in step.cfg.get("crrt_fluids", [])])
-# A fluid is in use from start_date up to, but not including, end_date (open when end_date is null).
+# Every use of each exposure: an infusion running at a positive rate (from, until), or a point in time.
+step.table("exposure_use", """
+    SELECT cohort_definition, patient_id, kind AS exposure, rate_from AS use_from, rate_until AS use_until
+    FROM infusion
+    WHERE kind IN ('tpn', 'insulin', 'albuterol') AND rate > 0
+    UNION ALL
+    SELECT c.cohort_definition, c.patient_id, k.kind, m.admin_dttm, m.admin_dttm
+    FROM cohort c
+    JOIN medication_admin_intermittent m ON m.hospitalization_id = c.hospitalization_id
+    JOIN intermittent_med k ON k.med_category = m.med_category
+    WHERE m.mar_action_group = $given AND m.med_dose > 0
+      AND (k.kind <> 'steroids' OR m.med_route_category IN (SELECT route FROM steroid_route))
+    UNION ALL
+    SELECT c.cohort_definition, c.patient_id, 'phos_repletion', m.admin_dttm, m.admin_dttm
+    FROM cohort c
+    JOIN medication_admin_intermittent m ON m.hospitalization_id = c.hospitalization_id
+    WHERE m.med_group = $group AND m.mar_action_group = $given AND m.med_dose > 0
+    UNION ALL
+    SELECT c.cohort_definition, c.patient_id, 'enteral_nutrition', i.recorded_dttm, i.recorded_dttm
+    FROM cohort c
+    JOIN input i ON i.hospitalization_id = c.hospitalization_id
+    JOIN enteral_category e ON e.input_category = i.input_category
+    WHERE i.input_volume > 0
+""", given=meds["administered_action_group"], group=repletion["med_group"])
+
+# A use counts in [start, end) when it overlaps it; a point use when start <= time < end. After t0 the
+# window is t0 to phosphate_window_end, end included; a use already running at t0 starts at hour 0.
+EXPOSURES = ["tpn", "insulin", "enteral_nutrition", "phos_repletion", "steroids", "albuterol"]
+WINDOW_FLAGS = ["steroids", "albuterol"]
+exposure_columns = ",\n           ".join(
+    [f"coalesce(bool_or(e.before_t0) FILTER (WHERE e.exposure = '{x}'), false) AS {x}_before_t0" for x in EXPOSURES]
+    + [f"min(e.hours_to_start) FILTER (WHERE e.exposure = '{x}') AS {x}_hours_to_start" for x in EXPOSURES]
+    + [f"count(e.hours_to_start) FILTER (WHERE e.exposure = '{x}') > 0 AS {x}" for x in WINDOW_FLAGS])
+step.table("exposures", f"""
+    WITH timed AS (
+        SELECT u.cohort_definition, u.patient_id, u.exposure,
+               u.use_from < c.t0 AND (u.use_until > c.t0 - $lookback::INTERVAL
+                                      OR u.use_from >= c.t0 - $lookback::INTERVAL) AS before_t0,
+               CASE WHEN u.use_from <= c.phosphate_window_end AND (u.use_until > c.t0 OR u.use_from >= c.t0)
+                    THEN epoch(greatest(u.use_from, c.t0) - c.t0) / 3600 END AS hours_to_start
+        FROM exposure_use u
+        JOIN cohort c USING (cohort_definition, patient_id)
+    )
+    SELECT c.cohort_definition, c.patient_id,
+           {exposure_columns}
+    FROM cohort c
+    LEFT JOIN timed e USING (cohort_definition, patient_id)
+    GROUP BY c.cohort_definition, c.patient_id
+""", lookback=timedelta(hours=exposure_lookback))
+
+# A period runs from start_date up to, but not including, end_date (open when end_date is null). Missing
+# when the site gives no periods.
+phosphate_periods = step.cfg.get("crrt_fluid_phosphate_periods")
+step.lookup("phosphate_fluid_period", {"start_date": "VARCHAR", "end_date": "VARCHAR"},
+            [(p["start_date"], p.get("end_date")) for p in phosphate_periods or []])
 step.table("crrt_fluid_at_t0", """
     WITH t0_date AS (
         SELECT cohort_definition, patient_id, CAST(timezone($tz, t0) AS DATE) AS t0_date FROM cohort
     )
     SELECT d.cohort_definition, d.patient_id,
-           string_agg(f.fluid, '; ' ORDER BY f.fluid) AS crrt_fluid,
-           bool_or(f.contains_phosphate) AS crrt_fluid_contains_phosphate
+           CASE WHEN $known THEN EXISTS (SELECT 1 FROM phosphate_fluid_period p
+                                        WHERE d.t0_date >= CAST(p.start_date AS DATE)
+                                          AND (p.end_date IS NULL OR d.t0_date < CAST(p.end_date AS DATE)))
+                END AS crrt_fluid_contains_phosphate
     FROM t0_date d
-    LEFT JOIN crrt_fluid f ON d.t0_date >= CAST(f.start_date AS DATE)
-                          AND (f.end_date IS NULL OR d.t0_date < CAST(f.end_date AS DATE))
-    GROUP BY d.cohort_definition, d.patient_id
-""", tz=step.cfg["timezone"])
+""", tz=step.cfg["timezone"], known=phosphate_periods is not None)
 
 step.table("daily_fluids", """
     WITH days AS (
         SELECT cohort_definition, patient_id, hospitalization_id, t0, admission_dttm, discharge_dttm,
-               unnest(range(-($before::BIGINT), CAST(floor(epoch(crrt_end - t0) / 86400) AS BIGINT) + 1)) AS day
+               unnest(range(-($before::BIGINT), CAST(floor(epoch(crrt_end - t0) / 3600 / $day_hours) AS BIGINT) + 1)) AS day
         FROM cohort
     ), bounds AS (
-        SELECT *, t0 + to_hours(24 * day) AS day_start, t0 + to_hours(24 * (day + 1)) AS day_end
+        SELECT *, t0 + to_hours($day_hours * day) AS day_start, t0 + to_hours($day_hours * (day + 1)) AS day_end
         FROM days
     ), fluid_in AS (
         SELECT b.cohort_definition, b.patient_id, b.day, sum(i.input_volume) AS input_ml
@@ -380,7 +449,7 @@ step.table("daily_fluids", """
     LEFT JOIN fluid_in i USING (cohort_definition, patient_id, day)
     LEFT JOIN fluid_out o USING (cohort_definition, patient_id, day)
     ORDER BY b.cohort_definition, b.patient_id, b.day
-""", before=fluids["days_before_t0"], unit=fluids["output_unit"])
+""", before=fluids["days_before_t0"], unit=fluids["output_unit"], day_hours=step.defs("day_hours"))
 
 step.table("fluid_balance", """
     SELECT cohort_definition, patient_id, sum(net_ml) AS net_balance_before_t0_ml
@@ -494,6 +563,29 @@ step.table("severity_labs", f"""
     LEFT JOIN severity_labs_long l USING (cohort_definition, patient_id)
     GROUP BY c.cohort_definition, c.patient_id
 """)
+
+albumin = covariates["albumin"]
+# Several results at the latest time: the lowest.
+step.table("albumin", """
+    WITH drawn AS (
+        SELECT c.cohort_definition, c.patient_id, l.lab_collect_dttm AS collected, l.lab_value_numeric AS value
+        FROM cohort c
+        JOIN labs l ON l.hospitalization_id = c.hospitalization_id
+                   AND l.lab_collect_dttm BETWEEN c.t0 - $lookback::INTERVAL AND c.t0
+        WHERE l.lab_category = $lab AND l.lab_specimen_category = $specimen AND l.lab_value_numeric IS NOT NULL
+    ), latest AS (
+        SELECT cohort_definition, patient_id, max(collected) AS collected
+        FROM drawn
+        GROUP BY cohort_definition, patient_id
+    )
+    SELECT c.cohort_definition, c.patient_id, min(d.value) AS albumin
+    FROM cohort c
+    LEFT JOIN latest t USING (cohort_definition, patient_id)
+    LEFT JOIN drawn d ON d.cohort_definition = t.cohort_definition AND d.patient_id = t.patient_id
+                     AND d.collected = t.collected
+    GROUP BY c.cohort_definition, c.patient_id
+""", lookback=timedelta(hours=albumin["lookback_before_t0_hours"]), lab=albumin["lab_category"],
+     specimen=albumin["specimen_category"])
 
 kdigo = severity["kdigo"]
 step.table("creatinine_before_t0", """
@@ -611,12 +703,14 @@ step.table("covariates", """
     JOIN medications USING (cohort_definition, patient_id)
     JOIN phosphate_repletion USING (cohort_definition, patient_id)
     JOIN enteral_nutrition USING (cohort_definition, patient_id)
+    JOIN exposures USING (cohort_definition, patient_id)
     JOIN crrt_fluid_at_t0 USING (cohort_definition, patient_id)
     JOIN fluid_balance USING (cohort_definition, patient_id)
     JOIN map_before_t0 USING (cohort_definition, patient_id)
     JOIN vasopressors USING (cohort_definition, patient_id)
     JOIN ecmo USING (cohort_definition, patient_id)
     JOIN severity_labs USING (cohort_definition, patient_id)
+    JOIN albumin USING (cohort_definition, patient_id)
     JOIN kdigo USING (cohort_definition, patient_id)
     JOIN imv_at_t0 USING (cohort_definition, patient_id)
     JOIN oxygenation USING (cohort_definition, patient_id)
@@ -633,6 +727,12 @@ for name in definitions:
     for source in ("before_t0", "first_recorded"):
         counts[f"{name}.weight_source.{source}"] = step.count(
             f"covariates {where} AND weight_source = $source", name=name, source=source)
+    counts[f"{name}.crrt_dose_initial_source.first_record"] = step.count(
+        f"covariates {where} AND crrt_dose_initial_source = 'first_record'", name=name)
+    for x in EXPOSURES:
+        counts[f"{name}.{x}_before_t0"] = step.count(f"covariates {where} AND {x}_before_t0", name=name)
+        counts[f"{name}.{x}_after_t0"] = step.count(f"covariates {where} AND {x}_hours_to_start IS NOT NULL",
+                                                   name=name)
     for lab in severity["labs"]:
         counts[f"{name}.{lab}_source.fallback"] = step.count(
             f"covariates {where} AND {lab}_source = 'fallback'", name=name)

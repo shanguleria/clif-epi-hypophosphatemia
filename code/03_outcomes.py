@@ -7,8 +7,9 @@ Stage 1: phosphate.
 2. phosphate_baseline     the last draw before t0, within the lookback
    phosphate_in_window    the draws in the phosphate window, each with the time of the next one
 3. phosphate_held         each in-window draw held until the next draw, the window end or the hold cap
-4. phosphate_outcomes     measured, hypophosphatemia and severe hypophosphatemia, hours to each, nadir, hours
-                          low and hours observed; missing when nothing is drawn in the window
+4. phosphate_outcomes     measured, number of draws, hypophosphatemia and severe hypophosphatemia, hours to
+                          each, days with each (day blocks from t0), nadir, hours low and hours observed;
+                          missing when nothing is drawn in the window
 5. phosphate_recheck      after the first low draw, no further draw within the recheck hours; missing when
                           the window ends first
 6. repletion_per_rrt_day  phosphate given t0 to CRRT end, per started block of CRRT days
@@ -22,12 +23,13 @@ Stage 2: respiratory, from the respiratory waterfall built in 02. "IMV" = device
 9. trach                  first trach evidence (airway table, else respiratory_support tracheostomy): on admission,
                           before t0, or the time of the trach event
 10. new_imv               not on IMV at t0, IMV starting after t0 within follow-up
-    vfd_day0              earliest IMV start in the index ICU stay (or in progress at ICU arrival) near t0
-11. vfd                   ventilator-free days to day 28 from day 0; trach on admission excluded
-12. competing_risk        on IMV at t0, no trach on admission: first of extubation, death, trach from t0, else
-                          censored at follow-up end; hours on IMV before t0
-13. extubation_time       first successful extubation: hours from VFD day 0 (VFD cohort), and hours from t0
-                          (anyone, whatever came first in 12)
+    intubation            on IMV at t0: start of the IMV episode in progress at t0
+11. vfd                   on IMV at t0, no trach on admission: ventilator-free days over follow-up from t0;
+                          intubation time relative to t0
+12. competing_risk        the same patients: first of extubation, death, trach from t0, else censored at
+                          follow-up end
+13. extubation_time       first successful extubation after t0 within follow-up (anyone, whatever came first
+                          in 12)
 
 Stage 3: hospital.
    last_vital             each hospitalization's last recorded vital sign
@@ -44,6 +46,7 @@ step = Step(__file__, tables=["labs", "medication_admin_intermittent", "airway",
             upstream={"cohort": "01_cohort", "covariates": "02_covariates", "resp_waterfall": "02_covariates"})
 phosphate = step.defs("phosphate")
 low, severe = phosphate["hypophosphatemia_below_mg_dl"], phosphate["severe_hypophosphatemia_below_mg_dl"]
+day_hours = step.defs("day_hours")
 
 step.table("phosphate_draws", """
     SELECT c.cohort_definition, c.patient_id, l.lab_collect_dttm AS drawn_at, min(l.lab_value_numeric) AS value
@@ -84,21 +87,34 @@ step.table("phosphate_held", """
     FROM phosphate_in_window
 """, hold=timedelta(hours=step.defs("outcomes.phosphate.value_holds_max_hours")))
 
+# Days are started blocks of day_hours from t0; a draw exactly at the window end falls in the last block.
 step.table("phosphate_outcomes", """
-    WITH summary AS (
-        SELECT cohort_definition, patient_id,
+    WITH windowed AS (
+        SELECT cohort_definition, patient_id, phosphate_window_end, t0,
+               greatest(1, ceil(epoch(phosphate_window_end - t0) / 3600 / $day_hours))::INTEGER AS window_days
+        FROM cohort
+    ), summary AS (
+        SELECT h.cohort_definition, h.patient_id,
                count(*) AS n_draws,
-               min(value) AS nadir,
-               min(drawn_at) FILTER (WHERE value < $low) AS first_low_at,
-               min(drawn_at) FILTER (WHERE value < $severe) AS first_severe_at,
-               sum(hours_held) AS hours_observed,
-               sum(hours_held) FILTER (WHERE value < $low) AS hours_low
-        FROM phosphate_held
-        GROUP BY cohort_definition, patient_id
+               min(h.value) AS nadir,
+               min(h.drawn_at) FILTER (WHERE h.value < $low) AS first_low_at,
+               min(h.drawn_at) FILTER (WHERE h.value < $severe) AS first_severe_at,
+               sum(h.hours_held) AS hours_observed,
+               sum(h.hours_held) FILTER (WHERE h.value < $low) AS hours_low,
+               count(DISTINCT least(floor(epoch(h.drawn_at - w.t0) / 3600 / $day_hours), w.window_days - 1))
+                   FILTER (WHERE h.value < $low) AS days_low,
+               count(DISTINCT least(floor(epoch(h.drawn_at - w.t0) / 3600 / $day_hours), w.window_days - 1))
+                   FILTER (WHERE h.value < $severe) AS days_severe
+        FROM phosphate_held h
+        JOIN windowed w USING (cohort_definition, patient_id)
+        GROUP BY h.cohort_definition, h.patient_id
     )
     SELECT c.cohort_definition, c.patient_id,
            coalesce(s.n_draws, 0) > 0 AS phosphate_measured_after_t0,
            coalesce(s.n_draws, 0) AS n_phosphate_after_t0,
+           w.window_days AS phosphate_window_days,
+           CASE WHEN s.n_draws > 0 THEN s.days_low END AS days_hypophos,
+           CASE WHEN s.n_draws > 0 THEN s.days_severe END AS days_severe_hypophos,
            s.nadir AS phosphate_nadir,
            CASE WHEN s.n_draws > 0 THEN s.first_low_at IS NOT NULL END AS hypophos,
            CASE WHEN s.n_draws > 0 THEN s.first_severe_at IS NOT NULL END AS severe_hypophos,
@@ -108,8 +124,9 @@ step.table("phosphate_outcomes", """
            coalesce(s.hours_observed, 0) AS hours_phosphate_observed,
            CASE WHEN s.n_draws > 0 THEN coalesce(s.hours_low, 0) END AS hours_hypophosphatemic
     FROM cohort c
+    JOIN windowed w USING (cohort_definition, patient_id)
     LEFT JOIN summary s USING (cohort_definition, patient_id)
-""", low=low, severe=severe)
+""", low=low, severe=severe, day_hours=day_hours)
 
 step.table("phosphate_recheck", """
     WITH first_low AS (
@@ -152,7 +169,7 @@ step.table("repletion_per_rrt_day", """
     LEFT JOIN during_crrt d USING (cohort_definition, patient_id)
 """, group=step.defs("covariates.phosphate_repletion.med_group"),
      given=step.defs("covariates.medications.administered_action_group"),
-     day_hours=step.defs("outcomes.rrt_day_hours"))
+     day_hours=day_hours)
 
 step.table("phosphate_timeline", """
     SELECT d.cohort_definition, d.patient_id, d.drawn_at, epoch(d.drawn_at - c.t0) / 3600 AS hours_from_t0,
@@ -256,26 +273,26 @@ step.table("new_imv", """
     LEFT JOIN first_after_t0 f USING (cohort_definition, patient_id)
 """)
 
-step.table("vfd_day0", """
-    SELECT c.cohort_definition, c.patient_id, min(e.imv_start) AS day0
+step.table("intubation", """
+    SELECT c.cohort_definition, c.patient_id, epoch(min(e.imv_start) - any_value(c.t0)) / 3600 AS hours
     FROM cohort c
-    JOIN imv_episode e ON e.hospitalization_id = c.hospitalization_id
-    WHERE (e.imv_start BETWEEN c.icu_in AND c.icu_out
-           OR (e.imv_start < c.icu_in AND coalesce(e.imv_end > c.icu_in, true)))
-      AND e.imv_start BETWEEN c.t0 - $within::INTERVAL AND c.t0 + $within::INTERVAL
+    JOIN covariates v USING (cohort_definition, patient_id)
+    JOIN imv_episode e ON e.hospitalization_id = c.hospitalization_id AND e.imv_start <= c.t0
+                      AND (e.imv_end IS NULL OR e.imv_end > c.t0)
+    WHERE v.imv_at_t0
     GROUP BY c.cohort_definition, c.patient_id
-""", within=timedelta(hours=step.defs("outcomes.respiratory.vfd_intubation_within_hours_of_t0")))
+""")
 
-vfd_days = step.defs("outcomes.respiratory.vfd_horizon_days")
+vfd_days = step.defs("cohort.followup_days")
 step.table("vfd", """
     WITH base AS (
-        SELECT c.cohort_definition, c.patient_id, c.hospitalization_id, c.t0, c.discharge_dttm, d.day0,
-               d.day0 + $horizon::INTERVAL AS day_end, s.died
+        SELECT c.cohort_definition, c.patient_id, c.hospitalization_id, c.discharge_dttm, c.t0 AS day0,
+               c.t0 + $horizon::INTERVAL AS day_end, s.died
         FROM cohort c
         JOIN discharge_status s USING (hospitalization_id)
-        JOIN vfd_day0 d USING (cohort_definition, patient_id)
+        JOIN covariates v USING (cohort_definition, patient_id)
         JOIN trach t USING (cohort_definition, patient_id)
-        WHERE NOT t.trach_on_admission
+        WHERE v.imv_at_t0 AND NOT t.trach_on_admission
     ), imv_hours AS (
         SELECT b.cohort_definition, b.patient_id,
                sum(epoch(least(coalesce(e.imv_end, b.discharge_dttm), b.day_end) - greatest(e.imv_start, b.day0))
@@ -297,7 +314,7 @@ step.table("vfd", """
     )
     SELECT c.cohort_definition, c.patient_id,
            b.day0 IS NOT NULL AS vfd_eligible,
-           epoch(b.day0 - c.t0) / 3600 AS vfd_day0_hours_from_t0,
+           i.hours AS intubation_hours_from_t0,
            CASE WHEN b.day0 IS NULL THEN NULL
                 WHEN b.died AND b.discharge_dttm <= b.day_end THEN 0
                 WHEN NOT coalesce(l.liberated, false) THEN 0
@@ -308,6 +325,7 @@ step.table("vfd", """
     LEFT JOIN imv_hours h USING (cohort_definition, patient_id)
     LEFT JOIN liberated l USING (cohort_definition, patient_id)
     LEFT JOIN discharged_on_imv o USING (cohort_definition, patient_id)
+    LEFT JOIN intubation i USING (cohort_definition, patient_id)
 """, horizon=timedelta(days=vfd_days), days=vfd_days)
 
 # Tie-break for events at the same time, load-bearing for determinism: died, then trach, then extubated.
@@ -338,47 +356,24 @@ step.table("competing_risk", """
     ), first_event AS (
         SELECT * FROM events
         QUALIFY row_number() OVER (PARTITION BY cohort_definition, patient_id ORDER BY hours, priority) = 1
-    ), imv_before_t0 AS (
-        SELECT b.cohort_definition, b.patient_id, epoch(b.t0 - min(e.imv_start)) / 3600 AS hours
-        FROM base b
-        JOIN imv_episode e ON e.hospitalization_id = b.hospitalization_id AND e.imv_start <= b.t0
-                          AND (e.imv_end IS NULL OR e.imv_end > b.t0)
-        GROUP BY b.cohort_definition, b.patient_id, b.t0
     )
     SELECT c.cohort_definition, c.patient_id,
            coalesce(b.eligible, false) AS cr_eligible,
            CASE WHEN b.eligible THEN coalesce(f.event, 'censored') END AS cr_event,
-           CASE WHEN b.eligible THEN coalesce(f.hours, epoch(b.followup_end - b.t0) / 3600) END AS cr_hours,
-           i.hours AS imv_hours_before_t0
+           CASE WHEN b.eligible THEN coalesce(f.hours, epoch(b.followup_end - b.t0) / 3600) END AS cr_hours
     FROM cohort c
     LEFT JOIN base b USING (cohort_definition, patient_id)
     LEFT JOIN first_event f USING (cohort_definition, patient_id)
-    LEFT JOIN imv_before_t0 i USING (cohort_definition, patient_id)
 """)
 
 step.table("extubation_time", """
-    WITH from_day0 AS (
-        SELECT d.cohort_definition, d.patient_id, epoch(min(x.extubated_at) - any_value(d.day0)) / 3600 AS hours
-        FROM vfd_day0 d
-        JOIN cohort c USING (cohort_definition, patient_id)
-        JOIN extubation x ON x.hospitalization_id = c.hospitalization_id
-                         AND x.extubated_at > d.day0 AND x.extubated_at <= d.day0 + $horizon::INTERVAL
-        GROUP BY d.cohort_definition, d.patient_id
-    ), after_t0 AS (
-        SELECT c.cohort_definition, c.patient_id, epoch(min(x.extubated_at) - any_value(c.t0)) / 3600 AS hours
-        FROM cohort c
-        JOIN extubation x ON x.hospitalization_id = c.hospitalization_id
-                         AND x.extubated_at > c.t0 AND x.extubated_at <= c.followup_end
-        GROUP BY c.cohort_definition, c.patient_id
-    )
-    SELECT c.cohort_definition, c.patient_id,
-           CASE WHEN v.vfd_eligible THEN f.hours END AS hours_to_extubation_from_vfd_day0,
-           a.hours AS hours_to_extubation_after_t0
+    SELECT c.cohort_definition, c.patient_id, epoch(min(x.extubated_at) - any_value(c.t0)) / 3600
+               AS hours_to_extubation_after_t0
     FROM cohort c
-    JOIN vfd v USING (cohort_definition, patient_id)
-    LEFT JOIN from_day0 f USING (cohort_definition, patient_id)
-    LEFT JOIN after_t0 a USING (cohort_definition, patient_id)
-""", horizon=timedelta(days=vfd_days))
+    LEFT JOIN extubation x ON x.hospitalization_id = c.hospitalization_id
+                          AND x.extubated_at > c.t0 AND x.extubated_at <= c.followup_end
+    GROUP BY c.cohort_definition, c.patient_id
+""")
 
 # Stage 3: hospital. discharge_dttm is the death time used elsewhere; the last vital sign is an alternative
 # for sensitivity analysis.

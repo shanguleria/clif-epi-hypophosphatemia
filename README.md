@@ -34,11 +34,11 @@ severity; respiratory):
 | `vitals` | `hospitalization_id`, `recorded_dttm`, `vital_category`, `vital_value` | `weight_kg`, `height_cm`, `map`, `spo2` |
 | `hospital_diagnosis` | `hospitalization_id`, `diagnosis_code`, `diagnosis_code_format`, `poa_present` | `diagnosis_code_format = ICD10CM`, `poa_present = 1` |
 | `renal_replacement_therapy` | adds `dialysate_flow_rate`, `pre_filter_replacement_fluid_rate`, `post_filter_replacement_fluid_rate` | dose = their sum ÷ weight |
-| `medication_admin_continuous` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_regular`; vasopressors `norepinephrine`, `epinephrine`, `phenylephrine`, `dopamine`, `vasopressin`, `angiotensin_ii`; `mar_action_group` ∈ {`administered`, `not_administered`} |
-| `medication_admin_intermittent` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_group`, `med_route_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_*` (9 categories), `med_group = phosphate_repletion`; routes `iv`, `enteral` |
+| `medication_admin_continuous` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_regular`, `albuterol`; vasopressors `norepinephrine`, `epinephrine`, `phenylephrine`, `dopamine`, `vasopressin`, `angiotensin_ii`; `mar_action_group` ∈ {`administered`, `not_administered`} |
+| `medication_admin_intermittent` | `hospitalization_id`, `admin_dttm`, `med_category`, `med_group`, `med_route_category`, `med_dose`, `med_dose_unit`, `mar_action_group` | `tpn`, `insulin_*` (9 categories), `med_group = phosphate_repletion` (routes `iv`, `enteral`); steroids `hydrocortisone`, `dexamethasone`, `methylprednisolone`, `prednisone`, `prednisolone` (routes `iv`, `im`, `enteral`); `albuterol`, `levalbuterol` |
 | `input` | `hospitalization_id`, `recorded_dttm`, `input_category`, `input_volume` | `enteral_nutrition`; all categories for fluid balance |
 | `output` | `hospitalization_id`, `recorded_dttm`, `output_category`, `output_value`, `output_unit` | all rows in `mL` for fluid balance |
-| `labs` | as in 01 | `creatinine` (`plasma_blood`), `bilirubin_total`, `inr`, `po2_arterial` |
+| `labs` | as in 01 | `creatinine` and `albumin` (`plasma_blood`), `bilirubin_total`, `inr`, `po2_arterial` |
 | `mcs` *(optional)* | `hospitalization_id`, `recorded_dttm`, `support_category` | `support_category = ecmo`. A site without this table gets ECMO as missing |
 | `respiratory_support` | `hospitalization_id`, `recorded_dttm`, `device_name`, `device_category`, `mode_name`, `mode_category`, `tracheostomy`, `fio2_set`, `lpm_set`, `peep_set`, `tidal_volume_set`, `resp_rate_set`, `resp_rate_obs`, `pressure_support_set`, `peak_inspiratory_pressure_set` | `device_category` ∈ {`imv`, `nippv`, `nasal_cannula`, `room_air`, `trach_collar`, `t_piece`}; `mode_category` ∈ {`acvc`, `simv`, `pressure_control`, `prvc`, `aprv`, `volume_support`, `ps_or_cpap`} |
 
@@ -103,8 +103,7 @@ the study brief, the decisions behind it, the config keys it uses, the code that
 analytic columns it owns and the synthetic patients that test it. It names keys, never values: values
 live only in `definitions.yaml`. Where the register is present, `tests/test_99_definitions_register.py`
 fails when a config key or analytic column has no owner or when the brief has changed since the register
-was reviewed, and writes a readable copy with current values to `docs/definitions_register.md`. Where it
-is absent (other sites), the test is skipped.
+was reviewed. Where it is absent (other sites), the test is skipped.
 
 ## Configuration
 
@@ -125,30 +124,27 @@ Edit `config/config.json`:
 | `redact_site_names` | Names that must never appear in pushed files (pre-push check) |
 | `dataset_version` | *Optional.* ETL or dataset release, recorded in provenance |
 | `output_root` | *Optional.* Output folder, relative to the config file. Default: the project's `output/` |
-| `crrt_fluids` | *Optional.* CRRT fluids used at this site and when. See [CRRT fluids](#crrt-fluids) |
+| `crrt_fluid_phosphate_periods` | *Optional.* Date ranges when this site's CRRT fluid contained phosphate. See [CRRT fluids](#crrt-fluids) |
 
 ### CRRT fluids
 
-CLIF records CRRT rates and modes but not which commercial fluid was hung. Each site therefore
-lists its fluids in `config/config.json`, with the dates each was in use:
+CLIF 3.0 records the potassium and calcium content of CRRT fluid but not its phosphate content.
+Each site therefore lists in `config/config.json` the date ranges when its CRRT fluid contained phosphate:
 
 ```json
-"crrt_fluids": [
-  {"name": "Fluid without phosphate", "contains_phosphate": false, "start_date": "2018-01-01", "end_date": "2022-07-01"},
-  {"name": "Fluid with phosphate",    "contains_phosphate": true,  "start_date": "2022-07-01", "end_date": null}
+"crrt_fluid_phosphate_periods": [
+  {"start_date": "2022-07-01", "end_date": null}
 ]
 ```
 
-- `02_covariates` matches each patient's CRRT start date, in the site timezone, to the entries whose
-  dates cover it. It writes `crrt_fluid` (the names, joined if several were in use) and
-  `crrt_fluid_contains_phosphate` (true if any of them contains phosphate).
-- `end_date: null` means still in use. The end date itself is excluded, so one fluid's end date can
-  be the next one's start date.
-- List fluids used side by side as separate entries with overlapping dates.
-- If the key is absent, the pipeline still runs and both columns are missing.
+- `02_covariates` checks each patient's CRRT start date, in the site timezone, against these ranges.
+  It writes `crrt_fluid_contains_phosphate`: true inside a range, false outside one.
+- `end_date: null` means the range is still open. The end date itself is excluded.
+- `[]` means the site's fluid never contained phosphate during the study period.
+- If the key is absent, the pipeline still runs and the column is missing.
 
-Ask the site's CRRT pharmacist or nephrology team which fluids were used over the study period, and
-when the site switched between them.
+Ask the site's CRRT pharmacist or nephrology team when, if ever, the site used a phosphate-containing
+fluid.
 
 `config/definitions.yaml` holds the study definitions and is identical at every site. Do not edit it
 per site.
@@ -196,17 +192,18 @@ case. The test runs the pipeline on those fixtures and checks every result again
 .venv/bin/python tests/test_all.py                 # Windows: .venv\Scripts\python tests\test_all.py
 ```
 
-After a test run, `code/dev/describe_outputs.py` writes `docs/data_dictionary.md`. It covers every column
-of every patient-level table, with its type, synthetic example values and provenance. It also writes CSV
-copies of the synthetic tables to `docs/synthetic_outputs/`. It reads only `dev_data/output`.
+When every test passes, `test_all.py` runs `code/dev/describe_outputs.py`, which writes `docs/definitions.md`:
+each definition with its provenance (where the register is present), current config values and analytic
+columns (type, synthetic examples), plus the other patient-level tables. It also writes CSV copies of the
+synthetic tables to `docs/synthetic_outputs/`. It reads only `dev_data/output`.
 
 ## Pipeline steps
 
 | Step | Language | Description |
 |---|---|---|
 | `01_cohort` | Python | Index CRRT episode, t0, phosphate and 28-day outcome windows, pre-CRRT hypophosphatemia exclusion, CONSORT counts |
-| `02_covariates` | Python | Covariates at t0, one row per cohort row: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose, TPN, insulin, enteral nutrition, phosphate repletion, site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR and KDIGO stage before t0; IMV at t0 and the lowest P/F and S/F before t0. Also saves the respiratory waterfall (`resp_waterfall.parquet`) for 03 |
-| `03_outcomes` | Python | Writes the analytic dataset (`analytic.parquet`: cohort + covariates + outcomes, one row per `cohort_definition` and patient). Phosphate: baseline value; over the phosphate window, hypophosphatemia and severe hypophosphatemia (missing when no phosphate is drawn), hours to each, nadir, hours hypophosphatemic (each value held to the next draw, at most 72 h), a no-recheck-after-low flag, and phosphate repletion per CRRT day; a long `phosphate_timeline.parquet`. Respiratory: new IMV after CRRT start, time of successful extubation (48 h off IMV; from intubation and from CRRT start), tracheostomy (on admission, before t0, or event time), VFD-28 from intubation, and competing-risk columns (on IMV at t0; extubation, death or trach from CRRT start). Hospital: in-hospital death timed at discharge and at the last vital sign, ICU length of stay (merged index stay) and hospital length of stay |
+| `02_covariates` | Python | Covariates at t0, one row per cohort row: demographics, weight/height/BMI, ESRD and Charlson from present-on-admission ICD-10-CM codes; CRRT modality and dose (initial = median over the first 3 h), TPN, insulin, enteral nutrition, phosphate repletion, systemic steroids and albuterol (each also as any use in the 72 h before t0 and hours from t0 to first use), phosphate in the site CRRT fluid, and a daily fluid table (`daily_fluids.parquet`); MAP, norepinephrine equivalents, ECMO, bilirubin, INR, albumin and KDIGO stage before t0; IMV at t0 and the lowest P/F and S/F before t0. Also saves the respiratory waterfall (`resp_waterfall.parquet`) for 03 |
+| `03_outcomes` | Python | Writes the analytic dataset (`analytic.parquet`: cohort + covariates + outcomes, one row per `cohort_definition` and patient). Phosphate: baseline value; over the phosphate window, hypophosphatemia and severe hypophosphatemia (missing when no phosphate is drawn), hours to each, days with each, nadir, hours hypophosphatemic (each value held to the next draw, at most 72 h), a no-recheck-after-low flag, and phosphate repletion per CRRT day; a long `phosphate_timeline.parquet`. Respiratory: new IMV after CRRT start, time of successful extubation (48 h off IMV, from CRRT start), tracheostomy (on admission, before t0, or event time), VFD-28 and competing-risk columns for patients on IMV at CRRT start (from CRRT start; extubation, death or trach), with intubation time. Hospital: in-hospital death timed at discharge and at the last vital sign, ICU length of stay (merged index stay) and hospital length of stay |
 | `04_descriptive` | R | *Stub.* Descriptive tables and models from the analytic dataset |
 
 ## Project structure
@@ -229,7 +226,7 @@ clif-epi-hypophosphatemia/
 │   ├── 04_descriptive.R
 │   └── dev/
 │       ├── make_synthetic.py      synthetic CLIF 3.0 fixtures
-│       └── describe_outputs.py    data dictionary of the synthetic outputs
+│       └── describe_outputs.py    definitions reference from the synthetic run
 ├── tests/
 │   ├── test_all.py                runs every step's test, then checks every definition is used
 │   ├── test_01_cohort.py

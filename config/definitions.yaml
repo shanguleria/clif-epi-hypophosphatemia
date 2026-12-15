@@ -1,6 +1,6 @@
 # Shared study definitions: identical at every site. Site-specific settings live in config.json.
 # Every key here must be read by some step; tests/test_all.py fails on one that is not.
-definition_version: "0.9.0"
+definition_version: "0.10.0"
 clif_version: "3.0.0"
 # CLIF 3.0 is unreleased; table and vocabulary names are pinned to this commit of the 3.0 branch.
 clif_spec_ref: "Common-Longitudinal-ICU-data-Format/CLIF@3ee2e0292d55017506d247deacc4edf5a1d0054d"
@@ -131,6 +131,7 @@ outlier_ranges:
       phosphate: {min: 0.0, max: 15.0, unit: mg/dl}
       creatinine: {min: 0.0, max: 20.0, unit: mg/dl}
       bilirubin_total: {min: 0.0, max: 80.0, unit: mg/dl}
+      albumin: {min: 0.0, max: 15.0, unit: g/dl}
       inr: {min: 0.0, max: 15.0}
       po2_arterial: {min: 0.0, max: 700.0, unit: mmhg}
   vitals:
@@ -141,6 +142,10 @@ outlier_ranges:
       height_cm: {min: 76, max: 255}
       map: {min: 0, max: 250}
       spo2: {min: 50, max: 100}
+
+# A "day" is a block of this many hours counted from t0: the daily fluid table (02), RRT days (repletion per
+# RRT day, at least one started block) and days with hypophosphatemia (03).
+day_hours: 24
 
 cohort:
   min_age_years: 18
@@ -156,8 +161,7 @@ cohort:
   crrt_episode_gap_hours: 24
   # Phosphate outcomes: t0 to the earliest of CRRT end + this, ICU-stay end and hospital discharge.
   phosphate_window_after_crrt_end_hours: 48
-  # Longer-term outcomes: t0 to the earlier of t0 + this and hospital discharge. VFD-28 has its own
-  # clock (outcomes.respiratory.vfd_horizon_days, counted from intubation).
+  # Longer-term outcomes, VFD-28 included: t0 to the earlier of t0 + this and hospital discharge.
   followup_days: 28
 
 phosphate:
@@ -227,8 +231,13 @@ covariates:
     # Dose = (dialysate + pre- and post-filter replacement rates) / weight, mL/kg/h. UF is not used.
     # Each record's rates hold until the next record, CRRT end, or this many hours.
     rate_carry_forward_max_hours: 24
+    # Initial dose: median of the record doses in t0 to t0 + this, else the first record with a rate.
+    initial_window_hours: 3
     # Time-weighted mean dose over t0 to t0 + each of these, cut at CRRT end.
     windows_hours: [24, 48, 72]
+  # Before-t0 medication and nutrition flags, and the phosphate repletion window, start this many hours
+  # before t0.
+  exposure_lookback_before_t0_hours: 72
   medications:
     administered_action_group: administered
     not_administered_action_group: not_administered
@@ -240,11 +249,15 @@ covariates:
     insulin_intermittent_categories: [insulin_aspart, insulin_degludec, insulin_detemir, insulin_glargine,
                                       insulin_glulisine, insulin_lispro, insulin_nph, insulin_regular,
                                       insulin_other]
-  # Repletion window: this many hours before t0 to phosphate_window_end. The pre-t0 part is also
-  # reported alone.
+    # Steroids and albuterol are flags only; their doses are not read, so they have no outlier ranges.
+    steroid_categories: [hydrocortisone, dexamethasone, methylprednisolone, prednisone, prednisolone]
+    steroid_routes: [iv, im, enteral]
+    albuterol_intermittent_categories: [albuterol, levalbuterol]
+    albuterol_infusion_categories: [albuterol]
+  # Repletion window: exposure_lookback_before_t0_hours before t0 to phosphate_window_end. The pre-t0 part
+  # is also reported alone.
   phosphate_repletion:
     med_group: phosphate_repletion
-    lookback_before_t0_hours: 72
     route_iv: iv
     route_enteral: enteral
   enteral_nutrition_categories: [enteral_nutrition]
@@ -290,6 +303,11 @@ covariates:
       stage_2_ratio: 2.0
       stage_3_ratio: 3.0
       stage_3_creatinine_mg_dl: 4.0
+  # Serum albumin: the last value in this lookback before t0.
+  albumin:
+    lab_category: albumin
+    specimen_category: plasma_blood
+    lookback_before_t0_hours: 72
   # Stage 4: respiratory. P/F and S/F over severity.window_before_t0_hours; the worst (lowest) of each.
   oxygenation:
     pao2_lab_category: po2_arterial
@@ -330,15 +348,9 @@ outcomes:
     value_holds_max_hours: 72
     # no_recheck_after_low: no further draw within this many hours of the first low draw.
     recheck_within_hours: 72
-  # Phosphate given t0 to CRRT end, divided by the started blocks of this many hours (at least one).
-  rrt_day_hours: 24
   respiratory:
     # Successful extubation: IMV ends and does not resume for more than this many hours.
     extubation_off_imv_hours: 48
-    # VFD day 0: the earliest IMV start in the index ICU stay within this many hours of t0, either side.
-    vfd_intubation_within_hours_of_t0: 72
-    # Counted from VFD day 0, not t0; cohort.followup_days is the same length counted from t0.
-    vfd_horizon_days: 28
     trach_airway_category: trach
     # First trach evidence at or before admission + this many hours = trach on admission.
     trach_on_admission_within_hours: 24
